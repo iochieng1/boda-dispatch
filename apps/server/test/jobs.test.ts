@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 
-import type { Job, JobChangesPage, JobPage } from "@boda-dispatch/shared";
+import {
+  type Job,
+  type JobChangesPage,
+  jobEventsPageSchema,
+  type JobEventsPage,
+  type JobPage,
+  jobSchema,
+} from "@boda-dispatch/shared";
 import { asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -780,6 +787,185 @@ describe("jobs", () => {
         url: `/v1/jobs/changes?since=${encodeURIComponent(new Date().toISOString())}`,
       });
       expect(res.statusCode).toBe(401);
+    });
+  });
+
+  describe("GET /v1/jobs/:id", () => {
+    const get = (id: string, headers: Record<string, string> = auth) =>
+      app.inject({ method: "GET", url: `/v1/jobs/${id}`, headers });
+
+    it("returns the job as it is now", async () => {
+      const job = await create();
+      await patch(job.id, { parcelDescription: "Envelope, sealed" });
+
+      const res = await get(job.id);
+
+      expect(res.statusCode).toBe(200);
+      const body = jobSchema.parse(res.json());
+      expect(body).toMatchObject({
+        id: job.id,
+        parcelDescription: "Envelope, sealed",
+        version: 2,
+      });
+    });
+
+    it("returns 404 for an unknown job and 400 for a bad id", async () => {
+      const missing = await get(randomUUID());
+      expect(missing.statusCode).toBe(404);
+      expect(missing.json()).toMatchObject({ message: "Job not found" });
+      expect((await get("not-a-uuid")).statusCode).toBe(400);
+    });
+
+    it("requires authentication", async () => {
+      const job = await create();
+      expect((await get(job.id, {})).statusCode).toBe(401);
+    });
+  });
+
+  describe("GET /v1/jobs/:id/events", () => {
+    const events = (
+      id: string,
+      query = "",
+      headers: Record<string, string> = auth,
+    ) =>
+      app.inject({
+        method: "GET",
+        url: `/v1/jobs/${id}/events${query}`,
+        headers,
+      });
+
+    it("returns the full audit trail, oldest first", async () => {
+      const job = await create();
+      const riderId = await createRider();
+      await patch(job.id, { status: "ASSIGNED", assignedRiderId: riderId });
+      await patch(job.id, { parcelDescription: "Envelope, sealed" });
+      await cancel(job.id, { reason: "Customer changed their mind" });
+
+      const res = await events(job.id);
+
+      expect(res.statusCode).toBe(200);
+      const page = jobEventsPageSchema.parse(res.json());
+      expect(page.nextCursor).toBeNull();
+      expect(page.events.map((e) => [e.type, e.payload])).toEqual([
+        ["JOB_CREATED", newJob],
+        [
+          "JOB_STATUS_CHANGED",
+          { from: "CREATED", to: "ASSIGNED", assignedRiderId: riderId },
+        ],
+        [
+          "JOB_UPDATED",
+          {
+            changes: {
+              parcelDescription: {
+                from: "Envelope for the lawyer",
+                to: "Envelope, sealed",
+              },
+            },
+          },
+        ],
+        [
+          "JOB_STATUS_CHANGED",
+          {
+            from: "ASSIGNED",
+            to: "CANCELLED",
+            reason: "Customer changed their mind",
+          },
+        ],
+      ]);
+      for (const event of page.events) {
+        expect(event).toMatchObject({
+          jobId: job.id,
+          actorType: "DISPATCHER",
+          actorId: dispatcher.id,
+        });
+      }
+    });
+
+    it("only returns the job's own events", async () => {
+      const job = await create();
+      const other = await create();
+      await patch(other.id, { parcelDescription: "Someone else's parcel" });
+
+      const page = (await events(job.id)).json<JobEventsPage>();
+
+      expect(page.events).toHaveLength(1);
+      expect(page.events[0]!.jobId).toBe(job.id);
+    });
+
+    it("pages with a cursor without skipping or repeating an event", async () => {
+      const job = await create();
+      for (const parcelDescription of ["One", "Two", "Three", "Four"]) {
+        await patch(job.id, { parcelDescription });
+      }
+      const all = (await events(job.id)).json<JobEventsPage>().events;
+      expect(all).toHaveLength(5);
+
+      const seen: number[] = [];
+      let cursor: string | null = null;
+      let pages = 0;
+      do {
+        const res = await events(
+          job.id,
+          `?limit=2${cursor ? `&cursor=${cursor}` : ""}`,
+        );
+        expect(res.statusCode).toBe(200);
+        const page: JobEventsPage = res.json<JobEventsPage>();
+        seen.push(...page.events.map((e) => e.id));
+        cursor = page.nextCursor;
+        pages++;
+      } while (cursor);
+
+      expect(pages).toBe(3);
+      expect(seen).toEqual(all.map((e) => e.id));
+    });
+
+    it("leaves out a recorded no-op edit", async () => {
+      const job = await create();
+      const res = await patch(job.id, {
+        parcelDescription: newJob.parcelDescription,
+        clientMutationId: randomUUID(),
+      });
+      expect(res.statusCode).toBe(200);
+      expect(await trail(job.id)).toHaveLength(2);
+
+      const page = (await events(job.id)).json<JobEventsPage>();
+
+      expect(page.events.map((e) => e.type)).toEqual(["JOB_CREATED"]);
+    });
+
+    it("returns an empty last page past the end of the trail", async () => {
+      const job = await create();
+      const [first] = (await events(job.id)).json<JobEventsPage>().events;
+
+      const res = await events(job.id, `?cursor=${first!.id}`);
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ events: [], nextCursor: null });
+    });
+
+    it("returns 404 for an unknown job", async () => {
+      const res = await events(randomUUID());
+      expect(res.statusCode).toBe(404);
+      expect(res.json()).toMatchObject({ message: "Job not found" });
+    });
+
+    it("returns 400 for a bad id, cursor or limit", async () => {
+      const job = await create();
+      expect((await events("not-a-uuid")).statusCode).toBe(400);
+      for (const query of [
+        "?cursor=abc",
+        "?cursor=0",
+        "?cursor=-1",
+        "?limit=0",
+        "?limit=101",
+      ]) {
+        expect((await events(job.id, query)).statusCode, query).toBe(400);
+      }
+    });
+
+    it("requires authentication", async () => {
+      const job = await create();
+      expect((await events(job.id, "", {})).statusCode).toBe(401);
     });
   });
 });

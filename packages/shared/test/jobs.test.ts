@@ -8,6 +8,7 @@ import {
   JOB_STATUSES,
   jobChangesQuerySchema,
   jobConflictSchema,
+  jobEventsQuerySchema,
   jobSchema,
   kenyanPhoneSchema,
   listJobsQuerySchema,
@@ -308,4 +309,21 @@ describe("jobChangesQuerySchema", () => {
       false,
     );
   });
+});
+
+describe("jobEventsQuerySchema", () => {
+  it("defaults the limit and accepts an event-id cursor", () => {
+    expect(jobEventsQuerySchema.parse({})).toEqual({ limit: 50 });
+    expect(jobEventsQuerySchema.parse({ cursor: "42", limit: "10" })).toEqual({
+      cursor: "42",
+      limit: 10,
+    });
+  });
+
+  it.each(["", "0", "-1", "abc", "1.5", "1234567890123456"])(
+    "rejects the cursor %j",
+    (cursor) => {
+      expect(jobEventsQuerySchema.safeParse({ cursor }).success).toBe(false);
+    },
+  );
 });

@@ -6,13 +6,16 @@ import {
   type JobChangesPage,
   type JobChangesQuery,
   type JobConflictCode,
+  type JobAuditEvent,
+  type JobEventsPage,
+  type JobEventsQuery,
   type JobEventType,
   type JobPage,
   type ListJobsQuery,
   type Location,
   type UpdateJobInput,
 } from "@boda-dispatch/shared";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 
 import type { Database } from "../db/client.js";
 import { jobEvents, jobs, riders } from "../db/schema.js";
@@ -254,6 +257,70 @@ export const listJobChanges = async (
       rows.length > limit && last
         ? `${last.updatedAtText}_${last.job.id}`
         : null,
+  };
+};
+
+/** One job, or undefined if there is none with that id. */
+export const getJob = async (
+  db: Database,
+  jobId: string,
+): Promise<Job | undefined> => {
+  const [row] = await db.select().from(jobs).where(eq(jobs.id, jobId));
+  return row && toJob(row);
+};
+
+const toJobAuditEvent = (
+  row: typeof jobEvents.$inferSelect,
+): JobAuditEvent => ({
+  id: row.id,
+  jobId: row.jobId,
+  actorType: row.actorType,
+  actorId: row.actorId,
+  type: row.type as JobEventType,
+  payload: row.payload as Record<string, unknown>,
+  createdAt: row.createdAt.toISOString(),
+});
+
+/**
+ * A job's audit trail, oldest first, keyset-paginated on the event id (a
+ * bigserial, so it orders events the way they were written and never ties).
+ * The cursor is the last event's id; the (job_id, id) index serves the scan.
+ * Returns undefined when the job doesn't exist.
+ */
+export const listJobEvents = async (
+  db: Database,
+  jobId: string,
+  { cursor, limit }: JobEventsQuery,
+): Promise<JobEventsPage | undefined> => {
+  const rows = await db
+    .select()
+    .from(jobEvents)
+    .where(
+      and(
+        eq(jobEvents.jobId, jobId),
+        cursor ? gt(jobEvents.id, Number(cursor)) : undefined,
+        // A replayed no-op edit is recorded only so its replay is recognised
+        // (see changeJob); nothing happened to the job, so it isn't shown.
+        sql`not (${jobEvents.type} = 'JOB_UPDATED' and ${jobEvents.payload} -> 'changes' = '{}'::jsonb)`,
+      ),
+    )
+    .orderBy(asc(jobEvents.id))
+    .limit(limit + 1);
+
+  // Only an empty page needs to tell "no such job" from "no more events".
+  if (rows.length === 0) {
+    const [found] = await db
+      .select({ id: jobs.id })
+      .from(jobs)
+      .where(eq(jobs.id, jobId))
+      .limit(1);
+    if (!found) return undefined;
+  }
+
+  const page = rows.slice(0, limit);
+  return {
+    events: page.map(toJobAuditEvent),
+    nextCursor: rows.length > limit ? String(page[page.length - 1]!.id) : null,
   };
 };
 

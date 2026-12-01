@@ -243,3 +243,48 @@ export const JOB_EVENT_TYPES = [
 ] as const;
 export const jobEventTypeSchema = z.enum(JOB_EVENT_TYPES);
 export type JobEventType = z.infer<typeof jobEventTypeSchema>;
+
+/** Who made a change. Mirrors the `actor_type` Postgres enum. */
+export const ACTOR_TYPES = ["DISPATCHER", "RIDER", "SYSTEM"] as const;
+export const actorTypeSchema = z.enum(ACTOR_TYPES);
+export type ActorType = z.infer<typeof actorTypeSchema>;
+
+/**
+ * One entry of a job's audit trail (`job_events`). `payload` depends on
+ * `type`: the create input for JOB_CREATED, `{ changes: { field: { from, to }
+ * } }` for JOB_UPDATED, `{ from, to, assignedRiderId?, reason? }` for
+ * JOB_STATUS_CHANGED.
+ */
+export const jobAuditEventSchema = z.object({
+  /** Increases with every event, across all jobs. */
+  id: z.number().int().positive(),
+  jobId: z.uuid(),
+  actorType: actorTypeSchema,
+  /** Dispatcher or rider id; null for SYSTEM events. */
+  actorId: z.uuid().nullable(),
+  type: jobEventTypeSchema,
+  payload: z.record(z.string(), z.unknown()),
+  createdAt: z.iso.datetime(),
+});
+export type JobAuditEvent = z.infer<typeof jobAuditEventSchema>;
+
+/**
+ * GET /v1/jobs/:id/events: the job's audit trail, oldest first. Pass
+ * `nextCursor` back as `cursor` for more.
+ */
+export const jobEventsQuerySchema = z.object({
+  /** Opaque: pass back the previous page's `nextCursor`. */
+  cursor: z
+    .string()
+    .regex(/^[1-9]\d{0,14}$/, "Invalid cursor")
+    .optional(),
+  limit: listJobsQuerySchema.shape.limit,
+});
+export type JobEventsQuery = z.infer<typeof jobEventsQuerySchema>;
+
+export const jobEventsPageSchema = z.object({
+  events: z.array(jobAuditEventSchema),
+  /** Null on the last page. */
+  nextCursor: z.string().nullable(),
+});
+export type JobEventsPage = z.infer<typeof jobEventsPageSchema>;
