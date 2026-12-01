@@ -919,6 +919,30 @@ describe("jobs", () => {
       expect(seen).toEqual(all.map((e) => e.id));
     });
 
+    it("leaves out a recorded no-op edit", async () => {
+      const job = await create();
+      const res = await patch(job.id, {
+        parcelDescription: newJob.parcelDescription,
+        clientMutationId: randomUUID(),
+      });
+      expect(res.statusCode).toBe(200);
+      expect(await trail(job.id)).toHaveLength(2);
+
+      const page = (await events(job.id)).json<JobEventsPage>();
+
+      expect(page.events.map((e) => e.type)).toEqual(["JOB_CREATED"]);
+    });
+
+    it("returns an empty last page past the end of the trail", async () => {
+      const job = await create();
+      const [first] = (await events(job.id)).json<JobEventsPage>().events;
+
+      const res = await events(job.id, `?cursor=${first!.id}`);
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ events: [], nextCursor: null });
+    });
+
     it("returns 404 for an unknown job", async () => {
       const res = await events(randomUUID());
       expect(res.statusCode).toBe(404);

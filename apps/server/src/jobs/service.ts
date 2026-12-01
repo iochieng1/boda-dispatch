@@ -292,8 +292,6 @@ export const listJobEvents = async (
   jobId: string,
   { cursor, limit }: JobEventsQuery,
 ): Promise<JobEventsPage | undefined> => {
-  if (!(await getJob(db, jobId))) return undefined;
-
   const rows = await db
     .select()
     .from(jobEvents)
@@ -301,10 +299,23 @@ export const listJobEvents = async (
       and(
         eq(jobEvents.jobId, jobId),
         cursor ? gt(jobEvents.id, Number(cursor)) : undefined,
+        // A replayed no-op edit is recorded only so its replay is recognised
+        // (see changeJob); nothing happened to the job, so it isn't shown.
+        sql`not (${jobEvents.type} = 'JOB_UPDATED' and ${jobEvents.payload} -> 'changes' = '{}'::jsonb)`,
       ),
     )
     .orderBy(asc(jobEvents.id))
     .limit(limit + 1);
+
+  // Only an empty page needs to tell "no such job" from "no more events".
+  if (rows.length === 0) {
+    const [found] = await db
+      .select({ id: jobs.id })
+      .from(jobs)
+      .where(eq(jobs.id, jobId))
+      .limit(1);
+    if (!found) return undefined;
+  }
 
   const page = rows.slice(0, limit);
   return {
