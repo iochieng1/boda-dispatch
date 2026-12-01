@@ -75,9 +75,13 @@ export const parsePhotonResponse = (body: PhotonResponse): GeocodeResult[] => {
     if (Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
 
     const label = photonLabel(props);
-    if (!label || seen.has(label)) continue;
-    seen.add(label);
-    results.push({ label, lat: round6(lat), lng: round6(lng) });
+    if (!label) continue;
+    // Same name at a different spot (another branch) is a different match.
+    const result = { label, lat: round6(lat), lng: round6(lng) };
+    const key = `${label}|${result.lat}|${result.lng}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(result);
   }
   return results;
 };

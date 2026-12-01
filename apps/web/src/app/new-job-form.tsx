@@ -58,6 +58,15 @@ function Place({
     setPicked(result);
   };
 
+  // Coordinates from a pick belong to that pick's address: once the address
+  // is retyped, clear them so they can't be sent with a different place.
+  const onAddressEdit = () => {
+    if (!picked) return;
+    if (latRef.current) latRef.current.value = "";
+    if (lngRef.current) lngRef.current.value = "";
+    setPicked(null);
+  };
+
   return (
     <fieldset className="space-y-3">
       <legend className="font-medium">{legend}</legend>
@@ -67,6 +76,7 @@ function Place({
         error={errors[`${prefix}.address`]}
         placeholder="Search, e.g. Sarit Centre, Westlands"
         onPick={onPick}
+        onEdit={onAddressEdit}
       />
       <div className="grid grid-cols-2 gap-3">
         <Field

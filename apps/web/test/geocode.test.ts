@@ -75,6 +75,14 @@ describe("parsePhotonResponse", () => {
     ).toHaveLength(1);
     expect(parsePhotonResponse({})).toEqual([]);
   });
+
+  it("keeps two places with the same name at different spots", () => {
+    const shell = { name: "Shell", street: "Ngong Road", countrycode: "KE" };
+    const results = parsePhotonResponse({
+      features: [feature(shell, [36.78, -1.3]), feature(shell, [36.76, -1.31])],
+    });
+    expect(results.map((r) => r.lng)).toEqual([36.78, 36.76]);
+  });
 });
 
 describe("searchAddress", () => {

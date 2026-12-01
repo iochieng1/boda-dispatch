@@ -26,12 +26,15 @@ export function AddressSearch({
   error,
   placeholder,
   onPick,
+  onEdit,
 }: {
   name: string;
   label: string;
   error?: string | undefined;
   placeholder?: string;
   onPick: (result: GeocodeResult) => void;
+  /** The dispatcher changed the address text (not by choosing a match). */
+  onEdit?: () => void;
 }) {
   const id = useId();
   const listId = `${id}-list`;
@@ -44,21 +47,26 @@ export function AddressSearch({
   const [active, setActive] = useState(-1);
   const [open, setOpen] = useState(false);
 
+  /** Stops any pending search and forgets its results. */
   const cancel = () => {
     clearTimeout(timer.current);
     inflight.current?.abort();
+    setStatus("idle");
+    setResults([]);
+    setActive(-1);
   };
   useEffect(() => cancel, []);
 
   const search = (query: string) => {
+    // Old results never stay pickable once the text has changed.
     cancel();
     if (query.trim().length < MIN_QUERY_LENGTH) {
-      setStatus("idle");
-      setResults([]);
       setOpen(false);
       return;
     }
     timer.current = setTimeout(() => {
+      // Focus may have moved on during the debounce.
+      if (document.activeElement !== inputRef.current) return;
       const controller = new AbortController();
       inflight.current = controller;
       setStatus("loading");
@@ -86,13 +94,18 @@ export function AddressSearch({
     cancel();
     if (inputRef.current) inputRef.current.value = result.label;
     setOpen(false);
-    setStatus("idle");
-    setResults([]);
     onPick(result);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (!open) return;
+    if (!open || status !== "results") {
+      if (event.key === "Escape" && open) {
+        event.preventDefault();
+        cancel();
+        setOpen(false);
+      }
+      return;
+    }
     switch (event.key) {
       case "ArrowDown":
         event.preventDefault();
@@ -140,10 +153,16 @@ export function AddressSearch({
         autoComplete="off"
         placeholder={placeholder}
         className="mt-1 w-full rounded border border-slate-300 px-3 py-2"
-        onChange={(event) => search(event.target.value)}
+        onChange={(event) => {
+          onEdit?.();
+          search(event.target.value);
+        }}
         onKeyDown={onKeyDown}
         onFocus={() => status !== "idle" && setOpen(true)}
-        onBlur={() => setOpen(false)}
+        onBlur={() => {
+          clearTimeout(timer.current);
+          setOpen(false);
+        }}
       />
       {showList && (
         <div className="absolute z-10 mt-1 w-full overflow-hidden rounded border border-slate-200 bg-white shadow-lg">
