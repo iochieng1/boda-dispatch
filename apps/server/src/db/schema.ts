@@ -1,4 +1,8 @@
-import { JOB_STATUSES, RIDER_STATUSES } from "@boda-dispatch/shared";
+import {
+  ACTOR_TYPES,
+  JOB_STATUSES,
+  RIDER_STATUSES,
+} from "@boda-dispatch/shared";
 import { sql } from "drizzle-orm";
 import {
   bigserial,
@@ -26,11 +30,7 @@ const longitude = (name: string) =>
 
 export const riderStatus = pgEnum("rider_status", RIDER_STATUSES);
 export const jobStatus = pgEnum("job_status", JOB_STATUSES);
-export const actorType = pgEnum("actor_type", [
-  "DISPATCHER",
-  "RIDER",
-  "SYSTEM",
-]);
+export const actorType = pgEnum("actor_type", ACTOR_TYPES);
 
 export const riders = pgTable(
   "riders",
