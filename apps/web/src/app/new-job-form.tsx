@@ -2,8 +2,10 @@
 
 import { type FormEvent, useRef, useState } from "react";
 
+import type { GeocodeResult } from "@/lib/geocode";
 import { parseJobForm } from "@/lib/job-form";
 
+import { AddressSearch } from "./address-search";
 import { useOutbox } from "./outbox-provider";
 
 const inputClass = "mt-1 w-full rounded border border-slate-300 px-3 py-2";
@@ -17,7 +19,7 @@ function Field({
   label: string;
   name: string;
   errors: Record<string, string>;
-} & React.InputHTMLAttributes<HTMLInputElement>) {
+} & React.ComponentProps<"input">) {
   const error = errors[name];
   return (
     <label className="block">
@@ -33,6 +35,10 @@ function Field({
   );
 }
 
+/** Shows the picked point on OpenStreetMap, to check the pin by eye. */
+const mapLink = ({ lat, lng }: { lat: number; lng: number }) =>
+  `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lng}#map=18/${lat}/${lng}`;
+
 function Place({
   legend,
   prefix,
@@ -42,18 +48,39 @@ function Place({
   prefix: "pickup" | "dropoff";
   errors: Record<string, string>;
 }) {
+  const latRef = useRef<HTMLInputElement>(null);
+  const lngRef = useRef<HTMLInputElement>(null);
+  const [picked, setPicked] = useState<GeocodeResult | null>(null);
+
+  const onPick = (result: GeocodeResult) => {
+    if (latRef.current) latRef.current.value = String(result.lat);
+    if (lngRef.current) lngRef.current.value = String(result.lng);
+    setPicked(result);
+  };
+
+  // Coordinates from a pick belong to that pick's address: once the address
+  // is retyped, clear them so they can't be sent with a different place.
+  const onAddressEdit = () => {
+    if (!picked) return;
+    if (latRef.current) latRef.current.value = "";
+    if (lngRef.current) lngRef.current.value = "";
+    setPicked(null);
+  };
+
   return (
     <fieldset className="space-y-3">
       <legend className="font-medium">{legend}</legend>
-      <Field
+      <AddressSearch
         label="Address"
         name={`${prefix}.address`}
-        errors={errors}
-        autoComplete="off"
-        placeholder="Kenyatta Ave, Nairobi"
+        error={errors[`${prefix}.address`]}
+        placeholder="Search, e.g. Sarit Centre, Westlands"
+        onPick={onPick}
+        onEdit={onAddressEdit}
       />
       <div className="grid grid-cols-2 gap-3">
         <Field
+          ref={latRef}
           label="Latitude"
           name={`${prefix}.lat`}
           errors={errors}
@@ -61,8 +88,10 @@ function Place({
           step="any"
           inputMode="decimal"
           placeholder="-1.2864"
+          onChange={() => setPicked(null)}
         />
         <Field
+          ref={lngRef}
           label="Longitude"
           name={`${prefix}.lng`}
           errors={errors}
@@ -70,8 +99,27 @@ function Place({
           step="any"
           inputMode="decimal"
           placeholder="36.8172"
+          onChange={() => setPicked(null)}
         />
       </div>
+      <p className="text-xs text-slate-500">
+        {picked ? (
+          <>
+            Coordinates filled from the search.{" "}
+            <a
+              href={mapLink(picked)}
+              target="_blank"
+              rel="noreferrer"
+              className="underline"
+            >
+              Check the pin on a map
+            </a>{" "}
+            and adjust them if it is off.
+          </>
+        ) : (
+          "Choose a search match to fill the coordinates, or type them."
+        )}
+      </p>
     </fieldset>
   );
 }
@@ -85,6 +133,8 @@ export function NewJobForm() {
     { kind: "created"; id: string | null } | { kind: "queued" } | null
   >(null);
   const [pending, setPending] = useState(false);
+  // Bumped after each submitted job, so the places start over.
+  const [formKey, setFormKey] = useState(0);
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -102,11 +152,13 @@ export function NewJobForm() {
         case "created":
           setCreated({ kind: "created", id: outcome.job?.id ?? null });
           formRef.current?.reset();
+          setFormKey((k) => k + 1);
           break;
         case "queued":
           // Kept in the outbox; it is created when the connection returns.
           setCreated({ kind: "queued" });
           formRef.current?.reset();
+          setFormKey((k) => k + 1);
           break;
         case "refused":
           setErrors(outcome.fieldErrors);
@@ -130,8 +182,18 @@ export function NewJobForm() {
         noValidate
         className="mt-4 space-y-5"
       >
-        <Place legend="Pickup" prefix="pickup" errors={errors} />
-        <Place legend="Drop-off" prefix="dropoff" errors={errors} />
+        <Place
+          key={`pickup-${formKey}`}
+          legend="Pickup"
+          prefix="pickup"
+          errors={errors}
+        />
+        <Place
+          key={`dropoff-${formKey}`}
+          legend="Drop-off"
+          prefix="dropoff"
+          errors={errors}
+        />
         <Field
           label="Parcel"
           name="parcelDescription"
