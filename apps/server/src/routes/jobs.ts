@@ -3,6 +3,7 @@ import {
   createJobInputSchema,
   IDEMPOTENT_REPLAYED_HEADER,
   jobChangesQuerySchema,
+  jobEventsQuerySchema,
   listJobsQuerySchema,
   type JobConflict,
   updateJobInputSchema,
@@ -18,13 +19,22 @@ import {
   type ChangeJobResult,
   changeJob,
   createJob,
+  getJob,
   listJobChanges,
+  listJobEvents,
   listJobs,
 } from "../jobs/service.js";
 import { publishJob } from "../realtime/publish.js";
 import { parseInput } from "./validate.js";
 
 const jobParamsSchema = z.object({ id: z.uuid() });
+
+const jobNotFound = (reply: FastifyReply) =>
+  reply.code(404).send({
+    statusCode: 404,
+    error: "Not Found",
+    message: "Job not found",
+  });
 
 const mutationIdReused = (reply: FastifyReply) =>
   reply.code(400).send({
@@ -52,11 +62,7 @@ const sendChangeResult = (
     case "mutation_id_reused":
       return mutationIdReused(reply);
     case "not_found":
-      return reply.code(404).send({
-        statusCode: 404,
-        error: "Not Found",
-        message: "Job not found",
-      });
+      return jobNotFound(reply);
     case "rider_not_found":
       // The route exists; it's a field that is wrong, so answer like any
       // other bad field rather than with the 404 used for a missing job.
@@ -132,6 +138,29 @@ const jobRoutes: FastifyPluginAsync = async (app) => {
     if (!query) return reply;
 
     return listJobChanges(app.db, query);
+  });
+
+  app.get("/:id", async (request, reply) => {
+    const params = parseInput(jobParamsSchema, request.params, reply, "job id");
+    if (!params) return reply;
+
+    return (await getJob(app.db, params.id)) ?? jobNotFound(reply);
+  });
+
+  app.get("/:id/events", async (request, reply) => {
+    const params = parseInput(jobParamsSchema, request.params, reply, "job id");
+    if (!params) return reply;
+    const query = parseInput(
+      jobEventsQuerySchema,
+      request.query,
+      reply,
+      "query",
+    );
+    if (!query) return reply;
+
+    return (
+      (await listJobEvents(app.db, params.id, query)) ?? jobNotFound(reply)
+    );
   });
 
   app.patch("/:id", async (request, reply) => {
