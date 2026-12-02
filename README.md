@@ -26,6 +26,7 @@ Dispatchers create delivery jobs and assign them to boda/parcel riders across Na
 - [x] Live job board: `job:created` / `job:updated` events to a dispatch room (relayed across instances by the Redis adapter), a dashboard board with a column per status, and catch-up after a reconnect via `GET /v1/jobs/changes`
 - [x] Optimistic concurrency: every edit and cancel sends the `baseVersion` it was made against; a stale one gets `409 VERSION_CONFLICT` with the current job, and the dashboard rebases non-overlapping edits automatically and asks the dispatcher about overlapping ones. Assigning a rider who is `BUSY` or already on an open job gets `409 RIDER_BUSY`
 - [x] Offline mutation queue: the dashboard stores every create, edit and cancel in an IndexedDB outbox before sending it, replays the queue in order on reconnect, and shows an offline banner with the number of changes waiting. Each change carries a `clientMutationId`, so a replay is applied once
+- [x] Riders and assignment: dispatchers add and edit riders (`/v1/riders`, a dashboard Riders page, `npm run rider:create`), assign from a picker on each new job (on-call riders first, through the outbox) and unassign before pickup. Riders sign in by phone with a one-time SMS code (`/v1/rider/auth/*`, SMS provider behind an interface: Africa's Talking, or the log in development), see their own open jobs, accept or decline them, mark them picked up and delivered, and go on or off call (`/v1/rider/*`). The board shows each job's rider, whether they accepted, who declined, and flags a job not accepted in time
 - [ ] Rider React Native app with offline support
 - [ ] Rider location updates
 - [ ] Presence (who's online, last seen)
@@ -44,6 +45,8 @@ npm run build:shared     # server and web import the compiled shared package
 npm run db:migrate
 # Create a dispatcher to log in with (prompts for the password)
 npm run dispatcher:create -w @boda-dispatch/server -- --email you@example.com --name "Your Name"
+# Optional: a rider to assign jobs to (or add riders on the dashboard's Riders page)
+npm run rider:create -w @boda-dispatch/server -- --name "Otieno Ouma" --phone 0712345678
 npm run dev:server       # http://localhost:4000/health
 npm run dev:web          # http://localhost:3000
 ```
@@ -52,15 +55,16 @@ npm run dev:web          # http://localhost:3000
 
 Run from the repo root.
 
-| Command                                  | What it does                                                                          |
-| ---------------------------------------- | ------------------------------------------------------------------------------------- |
-| `npm run dev:server` / `npm run dev:web` | Start the server or dashboard with hot reload                                         |
-| `npm test`                               | Unit tests plus server integration tests (starts throwaway Postgres/Redis containers) |
-| `npm run lint` / `npm run typecheck`     | Static checks across every workspace                                                  |
-| `npm run format:check`                   | Prettier check (`npm run format` to fix)                                              |
-| `npm run db:generate`                    | Generate a SQL migration after editing `apps/server/src/db/schema.ts`                 |
-| `npm run db:migrate`                     | Apply migrations to `DATABASE_URL`                                                    |
-| `npm run build`                          | Build shared, server and web; the server's `npm start` applies migrations, then boots |
+| Command                                                               | What it does                                                                          |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `npm run dev:server` / `npm run dev:web`                              | Start the server or dashboard with hot reload                                         |
+| `npm test`                                                            | Unit tests plus server integration tests (starts throwaway Postgres/Redis containers) |
+| `npm run lint` / `npm run typecheck`                                  | Static checks across every workspace                                                  |
+| `npm run format:check`                                                | Prettier check (`npm run format` to fix)                                              |
+| `npm run db:generate`                                                 | Generate a SQL migration after editing `apps/server/src/db/schema.ts`                 |
+| `npm run db:migrate`                                                  | Apply migrations to `DATABASE_URL`                                                    |
+| `npm run build`                                                       | Build shared, server and web; the server's `npm start` applies migrations, then boots |
+| `npm run rider:create -w @boda-dispatch/server -- --name … --phone …` | Add a rider from the command line (for seeding)                                       |
 
 ## Project structure
 
@@ -72,7 +76,9 @@ apps/
       server.ts         # Entry point: listen + graceful shutdown
       config.ts         # zod-validated environment variables
       realtime/         # Socket.IO server + Redis adapter
-      routes/           # HTTP routes
+      routes/           # HTTP routes (jobs, riders, rider app API)
+      riders/           # Rider accounts
+      sms/              # SMS senders (Africa's Talking, console)
       db/               # Drizzle schema, client, migration runner
     drizzle/            # Generated SQL migrations (committed)
     test/               # Vitest + Testcontainers integration tests
@@ -92,6 +98,10 @@ Decisions and the reasons for them. This section grows as features land.
 - **`client_mutation_id` + a unique index for offline replay.** Clients queue mutations while offline and replay them on reconnect. Because acks get lost, a mutation can arrive twice. Making the event-log insert the dedupe point means replays are idempotent without a separate idempotency store: the first event a mutation writes carries its id, and a repeat (checked under the job's row lock, or caught by the unique index when two copies of a create race) changes nothing and gets the original status code with the job as it is now, plus `Idempotent-Replayed: true`. The job as it is now, not as it was: clients keep the higher `version` anyway, so an old snapshot would only be replaced. The server checks that a repeat comes from the same dispatcher, for the same job (or, for a create, is a create); one that doesn't gets `400`. It does not compare request bodies, so a client must give every change a new id, as the dashboard does. A change that turned out to be a no-op is recorded too (an update with no changes), so its replay is recognised rather than judged against a job that has moved on.
 - **An outbox, not "send now, queue on failure".** Every dashboard change goes into the IndexedDB queue first and is sent from there, so online and offline take the same path and the order of changes is the order they were made. A rebased retry keeps its mutation id, so a lost answer at any step is still deduped. A change that conflicts on replay stays in the queue, marked, until the dispatcher keeps theirs or applies their own, and later changes to the same job wait behind it (they were made on top of it); other jobs' changes carry on. The board shows each job with the dispatcher's waiting changes applied, and new changes are based on that view, so three offline edits to one job rebase onto each other instead of conflicting with themselves. Tabs share the queue, replay it one at a time under a Web Lock and tell each other about changes over a `BroadcastChannel`. Changes are stored per dispatcher and replay only for them. The page itself still needs the network to load: there is no service worker.
 - **Photon for address search, called from the browser.** The API needs coordinates, so the new-job form searches as the dispatcher types and a chosen match fills the address, latitude and longitude. Photon is an OpenStreetMap geocoder built for type-ahead and needs no key; Nominatim's usage policy forbids autocomplete, and Google's geocoder costs money and ties the data to its maps. Results are biased to central Nairobi and limited to Kenya. Coordinates stay editable, with a link to check the pin on OpenStreetMap, and if the geocoder is down the form says so and still accepts typed coordinates. Addresses typed into the search go to the geocoder; `NEXT_PUBLIC_GEOCODER_URL` points it at a self-hosted Photon.
+- **Unassign before pickup, not reassign in one step; no change of hands after pickup.** An `ASSIGNED` job can go back to `CREATED` (the dispatcher unassigns it, or the rider declines it), and from there it is assigned to someone else like any new job, so "who had it and why it moved" is two plain audit events and the busy-rider check runs once, in one place. Once a job is `PICKED_UP` the parcel is physically with the rider: handing it to another rider is a real-world handover that the dispatcher should arrange and record, so the job is cancelled and a new one created rather than silently switching riders. A rider can decline only before accepting; after that they call the dispatcher (`409 ALREADY_ACCEPTED`), so a promised job isn't dropped from a tap.
+- **Accept and decline don't take a `baseVersion`.** They're about the assignment, which the server checks directly under the job's row lock (is it still assigned to this rider?), so a dispatcher fixing the parcel description meanwhile doesn't make a rider's accept bounce. Picked up and delivered do take one, like any status change, and go through the same rebase. Picking up records `acceptedAt` too, if the rider skipped accepting.
+- **Rider sign-in by SMS code, not passwords.** Riders change phones and forget passwords; the phone number is already how the business knows them. A 6-digit code lives in Redis for 5 minutes (`RIDER_CODE_TTL_SECONDS`), stored as an HMAC, used once, and gone after 5 wrong tries (`RIDER_CODE_MAX_ATTEMPTS`); requests are limited per phone (`RIDER_CODE_MAX_PER_PHONE`) and per IP, since each costs an SMS. Asking for a code always answers `202`, so the endpoint doesn't reveal who is a rider. Rider tokens are the same short JWT + rotating refresh token scheme as dispatchers', with a `role: "rider"` claim and refresh tokens owned by the rider; a rider's token on a dispatcher route gets `403`, and the two kinds of refresh token are never accepted at each other's endpoint. The SMS provider sits behind an `SmsSender` interface: `SMS_PROVIDER=africastalking` with `AFRICASTALKING_USERNAME` / `AFRICASTALKING_API_KEY` (username `sandbox` for their sandbox), or `console`, which only logs (development).
+- **"Overdue" is shown, not acted on.** A job assigned but not accepted within `NEXT_PUBLIC_ACCEPT_OVERDUE_MINUTES` (default 5) turns red on the board so staff can call the rider or reassign. The server doesn't unassign on its own: the rider may be on their way and just not have tapped, and only a person can tell.
 - **Socket.IO over raw WebSockets.** The board needs reconnection with backoff, rooms (per job, per rider), acknowledgements and a long-polling fallback for restrictive mobile networks. With raw `ws` we would rebuild all of that. The cost is a custom protocol, so clients must use a Socket.IO client, which is fine because we own every client.
 - **Redis adapter for horizontal scale.** With more than one server instance, a broadcast from instance A must reach sockets connected to instance B. `@socket.io/redis-adapter` relays broadcasts through Redis pub/sub. The same Redis will later back presence. Running several instances also needs sticky sessions for the long-polling transport (or websocket-only clients).
 - **PostgreSQL over MongoDB.** The core guarantees are relational: foreign keys from jobs to riders and dispatchers, check constraints (an assigned job must have a rider), a unique index for mutation dedupe, and conditional updates for optimistic concurrency, all inside transactions with the event log.
