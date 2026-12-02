@@ -371,9 +371,9 @@ describe("jobs", () => {
       ["CREATED", "PICKED_UP"],
       ["CREATED", "DELIVERED"],
       ["CREATED", "CREATED"],
-      ["ASSIGNED", "CREATED"],
       ["ASSIGNED", "DELIVERED"],
       ["PICKED_UP", "ASSIGNED"],
+      ["PICKED_UP", "CREATED"],
     ] as const)("returns 409 for %s -> %s", async (from, to) => {
       const job = await jobIn(from);
       const before = await trail(job.id);

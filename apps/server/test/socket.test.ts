@@ -94,7 +94,10 @@ describe("Socket.IO auth", () => {
         serverTime: expect.any(String),
       });
       const [serverSocket] = await app.io.in(client.id!).fetchSockets();
-      expect(serverSocket?.data.dispatcher.id).toBe(dispatcher.id);
+      expect(serverSocket?.data.principal).toMatchObject({
+        kind: "dispatcher",
+        dispatcher: { id: dispatcher.id },
+      });
     });
 
     it("refuses a connection without a token", async () => {
@@ -260,7 +263,10 @@ describe("Socket.IO auth", () => {
 
       expect(ack).toEqual({ ok: false, error: SOCKET_UNAUTHORIZED });
       const [serverSocket] = await app.io.in(client.id!).fetchSockets();
-      expect(serverSocket?.data.dispatcher.id).toBe(alice.id);
+      expect(serverSocket?.data.principal).toMatchObject({
+        kind: "dispatcher",
+        dispatcher: { id: alice.id },
+      });
     });
   });
 });

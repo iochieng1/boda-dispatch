@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 
-import type { TokenPair } from "@boda-dispatch/shared";
+import type { RiderTokenPair, TokenPair } from "@boda-dispatch/shared";
 import { inject } from "vitest";
 
-import { buildApp } from "../src/app.js";
+import { buildApp, type BuildAppOptions } from "../src/app.js";
 import { hashPassword } from "../src/auth/password.js";
 import { type Config, loadConfig } from "../src/config.js";
-import { dispatchers } from "../src/db/schema.js";
+import { dispatchers, riders } from "../src/db/schema.js";
+import type { SmsSender } from "../src/sms/sender.js";
 
 export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   ...loadConfig({
@@ -24,10 +25,34 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
   ...overrides,
 });
 
+/** Records text messages instead of sending them. */
+export class FakeSms implements SmsSender {
+  sent: { to: string; message: string }[] = [];
+  failNext = false;
+
+  async send(to: string, message: string) {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error("SMS provider down");
+    }
+    this.sent.push({ to, message });
+  }
+
+  /** The newest message to `to`. */
+  lastTo(to: string) {
+    return this.sent.findLast((m) => m.to === to);
+  }
+}
+
 // Test files share one Redis, so each app gets its own rate-limit keys.
-export const buildTestApp = (overrides: Partial<Config> = {}) =>
+export const buildTestApp = (
+  overrides: Partial<Config> = {},
+  options: Omit<BuildAppOptions, "rateLimitPrefix"> = {},
+) =>
   buildApp(testConfig(overrides), {
     rateLimitPrefix: `ratelimit:test:${randomUUID()}`,
+    sms: new FakeSms(),
+    ...options,
   });
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -62,4 +87,47 @@ export const loginAs = async (
     throw new Error(`Login failed: ${res.statusCode} ${res.body}`);
   }
   return res.json<TokenPair>();
+};
+
+/** A random, valid, normalised Kenyan mobile number. */
+export const randomPhone = () =>
+  `2547${String(Math.floor(Math.random() * 100_000_000)).padStart(8, "0")}`;
+
+/** Inserts a rider with a unique phone. */
+export const createRider = async (
+  app: App,
+  values: Partial<typeof riders.$inferInsert> = {},
+) => {
+  const [row] = await app.db
+    .insert(riders)
+    .values({ name: "Otieno", phone: randomPhone(), ...values })
+    .returning();
+  return row!;
+};
+
+/**
+ * Signs a rider in the way the app does: asks for a code, reads it from the
+ * fake SMS, and logs in with it.
+ */
+export const loginRider = async (app: App, phone: string) => {
+  const sms = app.sms as FakeSms;
+  const asked = await app.inject({
+    method: "POST",
+    url: "/v1/rider/auth/code",
+    payload: { phone },
+  });
+  if (asked.statusCode !== 202) {
+    throw new Error(`Code request failed: ${asked.statusCode} ${asked.body}`);
+  }
+  const code = /\b(\d{6})\b/.exec(sms.lastTo(phone)?.message ?? "")?.[1];
+  if (!code) throw new Error(`No code was texted to ${phone}`);
+  const res = await app.inject({
+    method: "POST",
+    url: "/v1/rider/auth/login",
+    payload: { phone, code },
+  });
+  if (res.statusCode !== 200) {
+    throw new Error(`Rider login failed: ${res.statusCode} ${res.body}`);
+  }
+  return res.json<RiderTokenPair>();
 };
