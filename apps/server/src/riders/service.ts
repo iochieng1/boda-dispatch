@@ -123,6 +123,21 @@ export const updateRider = async (
   }
 };
 
-/** A rider going on or off call (or a dispatcher marking them busy). */
-export const setRiderStatus = (db: Database, id: string, status: RiderStatus) =>
-  updateRider(db, id, { status });
+/**
+ * A rider going on or off call from the app. BUSY is a dispatcher's hold
+ * (assignments to the rider are refused), so a rider can't lift it.
+ */
+export const setOwnStatus = async (
+  db: Database,
+  id: string,
+  status: Exclude<RiderStatus, "BUSY">,
+): Promise<SaveRiderResult | { kind: "held_busy"; rider: Rider }> => {
+  const [row] = await db
+    .update(riders)
+    .set({ status })
+    .where(and(eq(riders.id, id), sql`${riders.status} <> 'BUSY'`))
+    .returning();
+  if (row) return { kind: "ok", rider: toRider(row), changed: true };
+  const rider = await findRider(db, id);
+  return rider ? { kind: "held_busy", rider } : { kind: "not_found" };
+};

@@ -31,7 +31,7 @@ import { publishRider } from "../realtime/publish.js";
 import {
   findRider,
   findRiderByPhone,
-  setRiderStatus,
+  setOwnStatus,
 } from "../riders/service.js";
 import { jobNotFound, jobParamsSchema, sendChangeResult } from "./jobs.js";
 import { parseInput } from "./validate.js";
@@ -146,7 +146,16 @@ const riderAppRoutes: FastifyPluginAsync = async (app) => {
   app.put("/me/status", async (request, reply) => {
     const body = parseInput(riderSetStatusInputSchema, request.body, reply);
     if (!body) return reply;
-    const result = await setRiderStatus(app.db, request.rider.id, body.status);
+    const result = await setOwnStatus(app.db, request.rider.id, body.status);
+    if (result.kind === "held_busy") {
+      return reply.code(409).send({
+        statusCode: 409,
+        error: "Conflict",
+        code: "HELD_BUSY",
+        message: "A dispatcher marked you busy; ask them to change it",
+        rider: result.rider,
+      });
+    }
     // The rider was authenticated a moment ago; deleted meanwhile is a 401.
     if (result.kind !== "ok") return unauthorized(reply, "Rider not found");
     if (result.changed) publishRider(app, result.rider);

@@ -92,7 +92,10 @@ export type RiderTokenPair = z.infer<typeof riderTokenPairSchema>;
 /** Statuses a rider sets themselves: on call or off call. */
 export const RIDER_SETTABLE_STATUSES = ["AVAILABLE", "OFFLINE"] as const;
 
-/** PUT /v1/rider/me/status. BUSY is set by dispatchers only. */
+/**
+ * PUT /v1/rider/me/status. BUSY is set by dispatchers only, and while a
+ * rider is BUSY they can't change their own status (`409 HELD_BUSY`).
+ */
 export const riderSetStatusInputSchema = z
   .object({ status: z.enum(RIDER_SETTABLE_STATUSES) })
   .strict();

@@ -12,10 +12,12 @@ import {
   type RiderJobList,
   type ServerToClientEvents,
 } from "@boda-dispatch/shared";
+import { eq } from "drizzle-orm";
 import { type Socket, io as connect } from "socket.io-client";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import type { buildApp } from "../src/app.js";
+import { riders } from "../src/db/schema.js";
 import {
   buildTestApp,
   createDispatcher,
@@ -431,6 +433,23 @@ describe("riders and their jobs", () => {
       expect((await setStatus(me, "OFFLINE")).json()).toMatchObject({
         status: "OFFLINE",
       });
+    });
+
+    it("can't lift a dispatcher's BUSY (409 HELD_BUSY)", async () => {
+      const me = await signIn();
+      await app.db
+        .update(riders)
+        .set({ status: "BUSY" })
+        .where(eq(riders.id, me.rider.id));
+
+      for (const status of ["AVAILABLE", "OFFLINE"]) {
+        const res = await setStatus(me, status);
+        expect(res.statusCode).toBe(409);
+        expect(res.json()).toMatchObject({
+          code: "HELD_BUSY",
+          rider: { status: "BUSY" },
+        });
+      }
     });
 
     it("can't mark itself BUSY", async () => {
