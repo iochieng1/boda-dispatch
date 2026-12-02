@@ -1,6 +1,9 @@
 import {
+  type AcceptJobInput,
+  type ActorType,
   canTransition,
   type CreateJobInput,
+  type DeclineJobInput,
   isTerminalStatus,
   type Job,
   type JobChangesPage,
@@ -13,9 +16,20 @@ import {
   type JobPage,
   type ListJobsQuery,
   type Location,
+  RIDER_JOB_STATUSES,
   type UpdateJobInput,
 } from "@boda-dispatch/shared";
-import { and, asc, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  ne,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 
 import type { Database } from "../db/client.js";
 import { jobEvents, jobs, riders } from "../db/schema.js";
@@ -40,18 +54,30 @@ export const toJob = (row: JobRow): Job => ({
   parcelDescription: row.parcelDescription,
   status: row.status,
   assignedRiderId: row.assignedRiderId,
+  assignedAt: row.assignedAt?.toISOString() ?? null,
+  acceptedAt: row.acceptedAt?.toISOString() ?? null,
+  declinedByRiderId: row.declinedByRiderId,
   version: row.version,
   createdBy: row.createdBy,
   createdAt: row.createdAt.toISOString(),
   updatedAt: row.updatedAt.toISOString(),
 });
 
+/** Who is making a change: a dispatcher or a rider, by id. */
+export type Actor = { type: Exclude<ActorType, "SYSTEM">; id: string };
+
+export const dispatcherActor = (id: string): Actor => ({
+  type: "DISPATCHER",
+  id,
+});
+export const riderActor = (id: string): Actor => ({ type: "RIDER", id });
+
 /** Appends to the audit trail. Call it in the same transaction as the change. */
 export const appendJobEvent = async (
   tx: Executor,
   event: {
     jobId: string;
-    dispatcherId: string;
+    actor: Actor;
     type: JobEventType;
     payload: Record<string, unknown>;
     /** Marks this event as the record of that client mutation. */
@@ -60,8 +86,8 @@ export const appendJobEvent = async (
 ) => {
   await tx.insert(jobEvents).values({
     jobId: event.jobId,
-    actorType: "DISPATCHER",
-    actorId: event.dispatcherId,
+    actorType: event.actor.type,
+    actorId: event.actor.id,
     type: event.type,
     payload: event.payload,
     clientMutationId: event.clientMutationId ?? null,
@@ -94,6 +120,7 @@ const findMutation = async (db: Executor, clientMutationId: string) => {
   const [event] = await db
     .select({
       jobId: jobEvents.jobId,
+      actorType: jobEvents.actorType,
       actorId: jobEvents.actorId,
       type: jobEvents.type,
     })
@@ -117,7 +144,11 @@ const replayedCreate = async (
 ): Promise<CreateJobResult | undefined> => {
   const event = await findMutation(db, clientMutationId);
   if (!event) return undefined;
-  if (event.type !== "JOB_CREATED" || event.actorId !== dispatcherId) {
+  if (
+    event.type !== "JOB_CREATED" ||
+    event.actorType !== "DISPATCHER" ||
+    event.actorId !== dispatcherId
+  ) {
     return { kind: "mutation_id_reused" };
   }
   const [row] = await db.select().from(jobs).where(eq(jobs.id, event.jobId));
@@ -159,7 +190,7 @@ export const createJob = async (
 
       await appendJobEvent(tx, {
         jobId: row!.id,
-        dispatcherId,
+        actor: dispatcherActor(dispatcherId),
         type: "JOB_CREATED",
         payload: input,
         clientMutationId,
@@ -329,6 +360,8 @@ export type ChangeJobResult =
       kind: "ok";
       job: Job;
       changed: boolean;
+      /** Who had the job before the change: they may need telling. */
+      previousRiderId: string | null;
       /** The mutation was applied before; `job` is how it is now. */
       replayed?: true;
     }
@@ -337,6 +370,8 @@ export type ChangeJobResult =
   | { kind: "mutation_id_reused" }
   /** The rider in the request doesn't exist. */
   | { kind: "rider_not_found" }
+  /** A rider tried to change a job that isn't theirs, or in a way they can't. */
+  | { kind: "forbidden"; message: string }
   /** The job's current state doesn't allow the change. */
   | { kind: "conflict"; code: JobConflictCode; message: string; job: Job };
 
@@ -349,223 +384,464 @@ const sameLocation = (a: Location, b: Location) =>
 const locationOf = (row: JobRow, which: "pickup" | "dropoff"): Location =>
   toJob(row)[which];
 
+type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+type ChangeOk = Extract<ChangeJobResult, { kind: "ok" }>;
+
+/** Columns to write; any of them may be an SQL expression such as now(). */
+type JobSet = {
+  [K in keyof typeof jobs.$inferInsert]?: (typeof jobs.$inferInsert)[K] | SQL;
+};
+
+type Locked = {
+  tx: Tx;
+  current: JobRow;
+  conflict: (code: JobConflictCode, message: string) => ChangeJobResult;
+  ok: (job: Job, changed: boolean) => ChangeOk;
+};
+
 /**
- * Edits a job and/or moves it to its next status, then appends what happened
- * to the audit trail, all in one transaction.
+ * Runs one change to a job in a transaction holding the job's row lock
+ * (SELECT ... FOR UPDATE), after the checks every change shares.
  *
  * Idempotent replay: with a `clientMutationId`, a change that was already
  * applied (its event carries that id) is answered with the job as it is now
  * and writes nothing, whatever has happened to the job since. The check runs
- * under the job's row lock, so two copies of one mutation racing each other
- * are serialised and the second sees the first's event.
- *
- * Optimistic concurrency: the change names the `version` it was made against
- * (`baseVersion`). If the job has moved on since, nothing is written and the
- * caller gets a VERSION_CONFLICT with the job as it is now, to rebase onto.
- * The row is locked first (SELECT ... FOR UPDATE) so that check and the write
- * see the same row, and the UPDATE itself is a compare-and-swap on version as
- * well, so a write can never land on a version it wasn't checked against.
- *
- * Assigning locks the rider too, so two jobs racing for one rider can't both
- * win: a rider who is BUSY or already holds an open job is refused.
+ * under the row lock, so two copies of one mutation racing each other are
+ * serialised and the second sees the first's event. If the id was recorded
+ * meanwhile by a change to another job (that one holds a different lock), the
+ * insert hits the unique index and the whole change is run again, which then
+ * finds that event.
  */
-export const changeJob = async (
+const lockedChange = async (
   db: Database,
-  dispatcherId: string,
+  actor: Actor,
   jobId: string,
-  input: UpdateJobInput & { reason?: string },
+  clientMutationId: string | undefined,
+  change: (locked: Locked) => Promise<ChangeJobResult>,
 ): Promise<ChangeJobResult> => {
+  const attempt = () =>
+    db.transaction(async (tx): Promise<ChangeJobResult> => {
+      const [current] = await tx
+        .select()
+        .from(jobs)
+        .where(eq(jobs.id, jobId))
+        .for("update");
+      if (!current) return { kind: "not_found" };
+
+      const ok = (job: Job, changed: boolean): ChangeOk => ({
+        kind: "ok",
+        job,
+        changed,
+        previousRiderId: current.assignedRiderId,
+      });
+
+      // Before any other check: a replay of an applied change succeeds even
+      // if the job has moved on or closed since.
+      if (clientMutationId) {
+        const applied = await findMutation(tx, clientMutationId);
+        if (applied) {
+          return applied.jobId === jobId &&
+            applied.actorType === actor.type &&
+            applied.actorId === actor.id &&
+            applied.type !== "JOB_CREATED"
+            ? { ...ok(toJob(current), false), replayed: true }
+            : { kind: "mutation_id_reused" };
+        }
+      }
+
+      const conflict = (
+        code: JobConflictCode,
+        message: string,
+      ): ChangeJobResult => ({
+        kind: "conflict",
+        code,
+        message,
+        job: toJob(current),
+      });
+
+      return change({ tx, current, conflict, ok });
+    });
+
   try {
-    return await applyChange(db, dispatcherId, jobId, input);
+    return await attempt();
   } catch (err) {
-    // The id was recorded meanwhile by a change to another job (same-job
-    // replays wait on the row lock instead). Re-running finds that event.
-    if (input.clientMutationId && isDuplicateMutation(err)) {
-      return applyChange(db, dispatcherId, jobId, input);
-    }
+    if (clientMutationId && isDuplicateMutation(err)) return attempt();
     throw err;
   }
 };
 
-const applyChange = async (
+/** A rider may only touch a job that is assigned to them right now. */
+const notTheirs = (current: JobRow, actor: Actor): ChangeJobResult | null =>
+  actor.type === "RIDER" && current.assignedRiderId !== actor.id
+    ? { kind: "forbidden", message: "This job isn't assigned to you" }
+    : null;
+
+/**
+ * Records a change that turned out to be a no-op (an update with no changes),
+ * so that a replay of its mutation is recognised instead of being judged
+ * against a job that moved on since. Hidden from the audit trail.
+ */
+const recordNoOp = async (
+  tx: Tx,
+  jobId: string,
+  actor: Actor,
+  clientMutationId: string | undefined,
+) => {
+  if (!clientMutationId) return;
+  await appendJobEvent(tx, {
+    jobId,
+    actor,
+    type: "JOB_UPDATED",
+    payload: { changes: {} },
+    clientMutationId,
+  });
+};
+
+/**
+ * Writes `set` with a compare-and-swap on the version the checks were made
+ * against. Unreachable failure while the row is locked; kept so the write is
+ * safe even if the lock ever goes.
+ */
+const writeJob = async (tx: Tx, current: JobRow, set: JobSet) => {
+  const [updated] = await tx
+    .update(jobs)
+    .set({ ...set, version: sql`${jobs.version} + 1`, updatedAt: sql`now()` })
+    .where(and(eq(jobs.id, current.id), eq(jobs.version, current.version)))
+    .returning();
+  if (!updated) throw new Error(`Job ${current.id} changed under a row lock`);
+  return updated;
+};
+
+/**
+ * Edits a job and/or moves it to its next status, then appends what happened
+ * to the audit trail, all in one transaction. See lockedChange for replays.
+ *
+ * Optimistic concurrency: the change names the `version` it was made against
+ * (`baseVersion`). If the job has moved on since, nothing is written and the
+ * caller gets a VERSION_CONFLICT with the job as it is now, to rebase onto.
+ * The row is locked first so that check and the write see the same row, and
+ * the UPDATE itself is a compare-and-swap on version as well.
+ *
+ * Assigning locks the rider too, so two jobs racing for one rider can't both
+ * win: a rider who is BUSY or already holds an open job is refused. Moving an
+ * ASSIGNED job back to CREATED unassigns its rider.
+ *
+ * A rider (actor type RIDER) may only move a job assigned to them, and only
+ * to PICKED_UP or DELIVERED; anything else is `forbidden`.
+ */
+export const changeJob = (
   db: Database,
-  dispatcherId: string,
+  actor: Actor,
   jobId: string,
   input: UpdateJobInput & { reason?: string },
 ): Promise<ChangeJobResult> =>
-  db.transaction(async (tx): Promise<ChangeJobResult> => {
-    const [current] = await tx
-      .select()
-      .from(jobs)
-      .where(eq(jobs.id, jobId))
-      .for("update");
-    if (!current) return { kind: "not_found" };
+  lockedChange(
+    db,
+    actor,
+    jobId,
+    input.clientMutationId,
+    async ({ tx, current, conflict, ok }) => {
+      const { clientMutationId, status, assignedRiderId } = input;
 
-    // Before any other check: a replay of an applied change succeeds even if
-    // the job has moved on or closed since.
-    const { clientMutationId } = input;
-    if (clientMutationId) {
-      const applied = await findMutation(tx, clientMutationId);
-      if (applied) {
-        return applied.jobId === jobId &&
-          applied.actorId === dispatcherId &&
-          applied.type !== "JOB_CREATED"
-          ? { kind: "ok", job: toJob(current), changed: false, replayed: true }
-          : { kind: "mutation_id_reused" };
+      if (actor.type === "RIDER") {
+        const refused = notTheirs(current, actor);
+        if (refused) return refused;
+        const riderMove =
+          status &&
+          (RIDER_JOB_STATUSES as readonly string[]).includes(status) &&
+          !input.pickup &&
+          !input.dropoff &&
+          input.parcelDescription === undefined &&
+          !assignedRiderId;
+        if (!riderMove) {
+          return {
+            kind: "forbidden",
+            message: "Riders can only mark their job picked up or delivered",
+          };
+        }
       }
-    }
 
-    const conflict = (
-      code: JobConflictCode,
-      message: string,
-    ): ChangeJobResult => ({
-      kind: "conflict",
-      code,
-      message,
-      job: toJob(current),
-    });
-
-    // A closed job can't change whatever version the client saw, and saying
-    // so spares it a rebase that could only fail again.
-    if (isTerminalStatus(current.status)) {
-      return conflict(
-        "JOB_CLOSED",
-        `Job is ${current.status} and can no longer change`,
-      );
-    }
-
-    if (current.version !== input.baseVersion) {
-      return conflict(
-        "VERSION_CONFLICT",
-        `Job has changed since version ${input.baseVersion}; it is now at version ${current.version}`,
-      );
-    }
-
-    const { status, assignedRiderId } = input;
-    if (status && !canTransition(current.status, status)) {
-      return conflict(
-        "INVALID_TRANSITION",
-        `Cannot move a job from ${current.status} to ${status}`,
-      );
-    }
-
-    if (assignedRiderId) {
-      const [rider] = await tx
-        .select({ id: riders.id, status: riders.status })
-        .from(riders)
-        .where(eq(riders.id, assignedRiderId))
-        .for("update");
-      if (!rider) return { kind: "rider_not_found" };
-
-      const [otherJob] = await tx
-        .select({ id: jobs.id })
-        .from(jobs)
-        .where(
-          and(
-            eq(jobs.assignedRiderId, assignedRiderId),
-            inArray(jobs.status, ACTIVE_STATUSES),
-            ne(jobs.id, jobId),
-          ),
-        )
-        .limit(1);
-      if (rider.status === "BUSY" || otherJob) {
-        return conflict("RIDER_BUSY", "Rider is already on another job");
-      }
-    }
-
-    // Only fields that actually differ are written and recorded.
-    const changes: Record<string, { from: unknown; to: unknown }> = {};
-    const set: Partial<typeof jobs.$inferInsert> = {};
-
-    for (const which of ["pickup", "dropoff"] as const) {
-      const next = input[which];
-      const prev = locationOf(current, which);
-      if (next && !sameLocation(prev, next)) {
-        changes[which] = { from: prev, to: next };
-        Object.assign(
-          set,
-          which === "pickup"
-            ? {
-                pickupAddress: next.address,
-                pickupLat: next.lat,
-                pickupLng: next.lng,
-              }
-            : {
-                dropoffAddress: next.address,
-                dropoffLat: next.lat,
-                dropoffLng: next.lng,
-              },
+      // A closed job can't change whatever version the client saw, and
+      // saying so spares it a rebase that could only fail again.
+      if (isTerminalStatus(current.status)) {
+        return conflict(
+          "JOB_CLOSED",
+          `Job is ${current.status} and can no longer change`,
         );
       }
-    }
-    if (
-      input.parcelDescription !== undefined &&
-      input.parcelDescription !== current.parcelDescription
-    ) {
-      changes.parcelDescription = {
-        from: current.parcelDescription,
-        to: input.parcelDescription,
-      };
-      set.parcelDescription = input.parcelDescription;
-    }
-    if (status) {
-      set.status = status;
-      if (assignedRiderId) set.assignedRiderId = assignedRiderId;
-    }
 
-    // Nothing differs: don't bump the version. A client mutation is still
-    // recorded (an update with no changes), so that a replay of it is
-    // recognised instead of being judged against a job that moved on since.
-    if (Object.keys(set).length === 0) {
-      if (clientMutationId) {
+      if (current.version !== input.baseVersion) {
+        return conflict(
+          "VERSION_CONFLICT",
+          `Job has changed since version ${input.baseVersion}; it is now at version ${current.version}`,
+        );
+      }
+
+      if (status && !canTransition(current.status, status)) {
+        return conflict(
+          "INVALID_TRANSITION",
+          `Cannot move a job from ${current.status} to ${status}`,
+        );
+      }
+
+      if (assignedRiderId) {
+        const [rider] = await tx
+          .select({ id: riders.id, status: riders.status })
+          .from(riders)
+          .where(eq(riders.id, assignedRiderId))
+          .for("update");
+        if (!rider) return { kind: "rider_not_found" };
+
+        const [otherJob] = await tx
+          .select({ id: jobs.id })
+          .from(jobs)
+          .where(
+            and(
+              eq(jobs.assignedRiderId, assignedRiderId),
+              inArray(jobs.status, ACTIVE_STATUSES),
+              ne(jobs.id, jobId),
+            ),
+          )
+          .limit(1);
+        if (rider.status === "BUSY" || otherJob) {
+          return conflict("RIDER_BUSY", "Rider is already on another job");
+        }
+      }
+
+      // Only fields that actually differ are written and recorded.
+      const changes: Record<string, { from: unknown; to: unknown }> = {};
+      const set: JobSet = {};
+
+      for (const which of ["pickup", "dropoff"] as const) {
+        const next = input[which];
+        const prev = locationOf(current, which);
+        if (next && !sameLocation(prev, next)) {
+          changes[which] = { from: prev, to: next };
+          Object.assign(
+            set,
+            which === "pickup"
+              ? {
+                  pickupAddress: next.address,
+                  pickupLat: next.lat,
+                  pickupLng: next.lng,
+                }
+              : {
+                  dropoffAddress: next.address,
+                  dropoffLat: next.lat,
+                  dropoffLng: next.lng,
+                },
+          );
+        }
+      }
+      if (
+        input.parcelDescription !== undefined &&
+        input.parcelDescription !== current.parcelDescription
+      ) {
+        changes.parcelDescription = {
+          from: current.parcelDescription,
+          to: input.parcelDescription,
+        };
+        set.parcelDescription = input.parcelDescription;
+      }
+
+      const unassigning = status === "CREATED" && current.status === "ASSIGNED";
+      if (status) {
+        set.status = status;
+        if (assignedRiderId) {
+          Object.assign(set, {
+            assignedRiderId,
+            assignedAt: sql`now()`,
+            acceptedAt: null,
+            declinedByRiderId: null,
+          });
+        }
+        if (unassigning) {
+          Object.assign(set, {
+            assignedRiderId: null,
+            assignedAt: null,
+            acceptedAt: null,
+          });
+        }
+        // Picking the parcel up shows the rider took the job.
+        if (status === "PICKED_UP" && !current.acceptedAt) {
+          set.acceptedAt = sql`now()`;
+        }
+      }
+
+      // Nothing differs: don't bump the version.
+      if (Object.keys(set).length === 0) {
+        await recordNoOp(tx, jobId, actor, clientMutationId);
+        return ok(toJob(current), false);
+      }
+
+      const updated = await writeJob(tx, current, set);
+
+      // The mutation id goes on the first event only (the index is unique).
+      let mutationId = clientMutationId;
+      if (Object.keys(changes).length > 0) {
         await appendJobEvent(tx, {
           jobId,
-          dispatcherId,
+          actor,
           type: "JOB_UPDATED",
-          payload: { changes: {} },
-          clientMutationId,
+          payload: { changes },
+          clientMutationId: mutationId,
+        });
+        mutationId = undefined;
+      }
+      if (status) {
+        await appendJobEvent(tx, {
+          jobId,
+          actor,
+          clientMutationId: mutationId,
+          type: "JOB_STATUS_CHANGED",
+          payload: {
+            from: current.status,
+            to: status,
+            ...(assignedRiderId && { assignedRiderId }),
+            ...(unassigning && { unassignedRiderId: current.assignedRiderId }),
+            ...(input.reason && { reason: input.reason }),
+          },
         });
       }
-      return { kind: "ok", job: toJob(current), changed: false };
-    }
 
-    const [updated] = await tx
-      .update(jobs)
-      .set({ ...set, version: sql`${jobs.version} + 1`, updatedAt: sql`now()` })
-      .where(and(eq(jobs.id, jobId), eq(jobs.version, input.baseVersion)))
-      .returning();
-    // Unreachable while the row is locked; kept so the write is safe even if
-    // the lock ever goes.
-    if (!updated) {
-      throw new Error(`Job ${jobId} changed under a row lock`);
-    }
+      return ok(toJob(updated), true);
+    },
+  );
 
-    // The mutation id goes on the first event only (the index is unique).
-    let mutationId = clientMutationId;
-    if (Object.keys(changes).length > 0) {
+/**
+ * A rider accepts a job assigned to them: records `acceptedAt`, and the job
+ * stays ASSIGNED. No `baseVersion`: accepting is about the assignment, which
+ * is checked directly under the row lock, so a dispatcher's edit to the parcel
+ * meanwhile doesn't get in the way. Accepting again changes nothing.
+ */
+export const acceptJob = (
+  db: Database,
+  riderId: string,
+  jobId: string,
+  { clientMutationId }: AcceptJobInput,
+): Promise<ChangeJobResult> => {
+  const actor = riderActor(riderId);
+  return lockedChange(
+    db,
+    actor,
+    jobId,
+    clientMutationId,
+    async ({ tx, current, conflict, ok }) => {
+      const refused = notTheirs(current, actor);
+      if (refused) return refused;
+      if (isTerminalStatus(current.status)) {
+        return conflict(
+          "JOB_CLOSED",
+          `Job is ${current.status} and can no longer change`,
+        );
+      }
+      // Already accepted, or already picked up (which accepts it).
+      if (current.acceptedAt) {
+        await recordNoOp(tx, jobId, actor, clientMutationId);
+        return ok(toJob(current), false);
+      }
+
+      const updated = await writeJob(tx, current, {
+        acceptedAt: sql`now()`,
+      });
       await appendJobEvent(tx, {
         jobId,
-        dispatcherId,
-        type: "JOB_UPDATED",
-        payload: { changes },
-        clientMutationId: mutationId,
+        actor,
+        type: "JOB_ACCEPTED",
+        payload: {},
+        clientMutationId,
       });
-      mutationId = undefined;
-    }
-    if (status) {
+      return ok(toJob(updated), true);
+    },
+  );
+};
+
+/**
+ * A rider declines a job assigned to them: it goes back to CREATED, with no
+ * rider, for the dispatcher to give to someone else, and the board shows who
+ * declined. Only before they accepted it: after that they call the dispatcher,
+ * who can unassign it, so a rider can't drop a job they promised to take.
+ */
+export const declineJob = (
+  db: Database,
+  riderId: string,
+  jobId: string,
+  { reason, clientMutationId }: DeclineJobInput,
+): Promise<ChangeJobResult> => {
+  const actor = riderActor(riderId);
+  return lockedChange(
+    db,
+    actor,
+    jobId,
+    clientMutationId,
+    async ({ tx, current, conflict, ok }) => {
+      const refused = notTheirs(current, actor);
+      if (refused) return refused;
+      if (isTerminalStatus(current.status)) {
+        return conflict(
+          "JOB_CLOSED",
+          `Job is ${current.status} and can no longer change`,
+        );
+      }
+      if (current.status !== "ASSIGNED") {
+        return conflict(
+          "INVALID_TRANSITION",
+          `Cannot decline a job that is ${current.status}`,
+        );
+      }
+      if (current.acceptedAt) {
+        return conflict(
+          "ALREADY_ACCEPTED",
+          "You accepted this job; call the dispatcher to hand it back",
+        );
+      }
+
+      const updated = await writeJob(tx, current, {
+        status: "CREATED",
+        assignedRiderId: null,
+        assignedAt: null,
+        declinedByRiderId: riderId,
+      });
       await appendJobEvent(tx, {
         jobId,
-        dispatcherId,
-        clientMutationId: mutationId,
-        type: "JOB_STATUS_CHANGED",
-        payload: {
-          from: current.status,
-          to: status,
-          ...(assignedRiderId && { assignedRiderId }),
-          ...(input.reason && { reason: input.reason }),
-        },
+        actor,
+        type: "JOB_DECLINED",
+        payload: { ...(reason && { reason }) },
+        clientMutationId,
       });
-    }
+      return ok(toJob(updated), true);
+    },
+  );
+};
 
-    return { kind: "ok", job: toJob(updated), changed: true };
-  });
+/** The rider's open jobs (ASSIGNED and PICKED_UP), oldest assignment first. */
+export const listRiderJobs = async (
+  db: Database,
+  riderId: string,
+): Promise<Job[]> => {
+  const rows = await db
+    .select()
+    .from(jobs)
+    .where(
+      and(
+        eq(jobs.assignedRiderId, riderId),
+        inArray(jobs.status, ACTIVE_STATUSES),
+      ),
+    )
+    .orderBy(asc(jobs.assignedAt), asc(jobs.id));
+  return rows.map(toJob);
+};
+
+/** One of the rider's jobs (any status); undefined if it isn't theirs. */
+export const getRiderJob = async (
+  db: Database,
+  riderId: string,
+  jobId: string,
+): Promise<Job | undefined> => {
+  const [row] = await db
+    .select()
+    .from(jobs)
+    .where(and(eq(jobs.id, jobId), eq(jobs.assignedRiderId, riderId)));
+  return row && toJob(row);
+};
