@@ -55,6 +55,15 @@ export const jobSchema = z.object({
   parcelDescription: z.string(),
   status: jobStatusSchema,
   assignedRiderId: z.uuid().nullable(),
+  /** When the current rider was assigned; null when nobody is. */
+  assignedAt: z.iso.datetime().nullable(),
+  /** When the assigned rider accepted the job; null until they do. */
+  acceptedAt: z.iso.datetime().nullable(),
+  /**
+   * The rider who last declined the job, while it waits for someone else.
+   * Cleared when it is assigned again.
+   */
+  declinedByRiderId: z.uuid().nullable(),
   /** Optimistic-concurrency token: echo it back on every update. */
   version: z.number().int().positive(),
   createdBy: z.uuid(),
@@ -84,12 +93,15 @@ export const IDEMPOTENT_REPLAYED_HEADER = "idempotent-replayed";
 /**
  * Where a job may go next. A job moves forward one step at a time and any job
  * that isn't finished can be cancelled; DELIVERED and CANCELLED are final.
+ * An assigned job can go back to CREATED before pickup: the dispatcher
+ * unassigns it (to give it to someone else) or the rider declines it. After
+ * pickup the parcel is with the rider, so it can't silently change hands.
  */
 export const JOB_TRANSITIONS: Readonly<
   Record<JobStatus, readonly JobStatus[]>
 > = {
   CREATED: ["ASSIGNED", "CANCELLED"],
-  ASSIGNED: ["PICKED_UP", "CANCELLED"],
+  ASSIGNED: ["PICKED_UP", "CREATED", "CANCELLED"],
   PICKED_UP: ["DELIVERED", "CANCELLED"],
   DELIVERED: [],
   CANCELLED: [],
@@ -103,7 +115,8 @@ export const isTerminalStatus = (status: JobStatus): boolean =>
 
 /**
  * The fields of a job a dispatcher can change. Assigning needs a rider, and a
- * rider only makes sense when assigning.
+ * rider only makes sense when assigning. Moving an ASSIGNED job back to
+ * CREATED unassigns its rider.
  */
 const jobEditShape = {
   pickup: locationSchema.optional(),
@@ -166,12 +179,14 @@ export type CancelJobInput = z.infer<typeof cancelJobInputSchema>;
  * - INVALID_TRANSITION: the job can't move to the requested status from its
  *   current one.
  * - RIDER_BUSY: the rider is already on another job.
+ * - ALREADY_ACCEPTED: the rider accepted the job before; it can't be declined.
  */
 export const JOB_CONFLICT_CODES = [
   "VERSION_CONFLICT",
   "JOB_CLOSED",
   "INVALID_TRANSITION",
   "RIDER_BUSY",
+  "ALREADY_ACCEPTED",
 ] as const;
 export const jobConflictCodeSchema = z.enum(JOB_CONFLICT_CODES);
 export type JobConflictCode = z.infer<typeof jobConflictCodeSchema>;
@@ -240,6 +255,8 @@ export const JOB_EVENT_TYPES = [
   "JOB_CREATED",
   "JOB_UPDATED",
   "JOB_STATUS_CHANGED",
+  "JOB_ACCEPTED",
+  "JOB_DECLINED",
 ] as const;
 export const jobEventTypeSchema = z.enum(JOB_EVENT_TYPES);
 export type JobEventType = z.infer<typeof jobEventTypeSchema>;
@@ -252,8 +269,9 @@ export type ActorType = z.infer<typeof actorTypeSchema>;
 /**
  * One entry of a job's audit trail (`job_events`). `payload` depends on
  * `type`: the create input for JOB_CREATED, `{ changes: { field: { from, to }
- * } }` for JOB_UPDATED, `{ from, to, assignedRiderId?, reason? }` for
- * JOB_STATUS_CHANGED.
+ * } }` for JOB_UPDATED, `{ from, to, assignedRiderId?, unassignedRiderId?,
+ * reason? }` for JOB_STATUS_CHANGED, `{}` for JOB_ACCEPTED and `{ reason? }`
+ * for JOB_DECLINED (whose actor is the rider who declined).
  */
 export const jobAuditEventSchema = z.object({
   /** Increases with every event, across all jobs. */

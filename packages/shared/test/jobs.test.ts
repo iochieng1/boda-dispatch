@@ -65,6 +65,9 @@ const validJob = {
   parcelDescription: "Box",
   status: "CREATED",
   assignedRiderId: null,
+  assignedAt: null,
+  acceptedAt: null,
+  declinedByRiderId: null,
   version: 1,
   createdBy: "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
   createdAt: "2026-11-06T09:00:00.000Z",
@@ -148,6 +151,7 @@ describe("canTransition", () => {
     ["CREATED", "CANCELLED"],
     ["ASSIGNED", "CANCELLED"],
     ["PICKED_UP", "CANCELLED"],
+    ["ASSIGNED", "CREATED"],
   ] as const)("allows %s -> %s", (from, to) => {
     expect(canTransition(from, to)).toBe(true);
   });
@@ -155,8 +159,8 @@ describe("canTransition", () => {
   it.each([
     ["CREATED", "PICKED_UP"],
     ["CREATED", "DELIVERED"],
-    ["ASSIGNED", "CREATED"],
     ["ASSIGNED", "DELIVERED"],
+    ["PICKED_UP", "CREATED"],
     ["PICKED_UP", "ASSIGNED"],
     ["CREATED", "CREATED"],
   ] as const)("refuses %s -> %s", (from, to) => {
