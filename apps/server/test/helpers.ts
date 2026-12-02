@@ -44,13 +44,17 @@ export class FakeSms implements SmsSender {
   }
 }
 
-// Test files share one Redis, so each app gets its own rate-limit keys.
+// Test files share one Redis, so each app gets its own rate-limit keys and
+// its own Socket.IO channel: a cross-instance request (fetchSockets) must not
+// wait on apps from other files that are starting or closing. Tests of two
+// instances working together pass the same `socketChannel` to both.
 export const buildTestApp = (
   overrides: Partial<Config> = {},
   options: Omit<BuildAppOptions, "rateLimitPrefix"> = {},
 ) =>
   buildApp(testConfig(overrides), {
     rateLimitPrefix: `ratelimit:test:${randomUUID()}`,
+    socketChannel: `socket.io-test-${randomUUID()}`,
     sms: new FakeSms(),
     ...options,
   });

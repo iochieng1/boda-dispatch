@@ -58,7 +58,12 @@ const principalLog = (p: Principal) =>
  * expires; the socket (its id and rooms) stays as it is. A socket whose token
  * runs out without a refresh gets `auth:expired` and is disconnected.
  */
-export const attachSocketServer = (app: FastifyInstance, redis: Redis) => {
+export const attachSocketServer = (
+  app: FastifyInstance,
+  redis: Redis,
+  /** Redis channel prefix; instances that should share events share it. */
+  channel = "socket.io",
+) => {
   const pubClient = redis.duplicate();
   const subClient = redis.duplicate();
 
@@ -78,7 +83,7 @@ export const attachSocketServer = (app: FastifyInstance, redis: Redis) => {
   // until then the default in-memory adapter serves this instance alone.
   // ioredis re-subscribes by itself after later reconnects.
   subClient.once("ready", () => {
-    io.adapter(createAdapter(pubClient, subClient));
+    io.adapter(createAdapter(pubClient, subClient, { key: channel }));
     app.log.debug("Socket.IO Redis adapter attached");
   });
 

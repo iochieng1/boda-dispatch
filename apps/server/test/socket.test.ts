@@ -32,8 +32,10 @@ describe("Socket.IO auth", () => {
   let url: string;
   const clients: ClientSocket[] = [];
 
+  const socketChannel = `socket.io-test-${randomUUID()}`;
+
   beforeAll(async () => {
-    app = await buildTestApp();
+    app = await buildTestApp({}, { socketChannel });
     await app.listen({ port: 0, host: "127.0.0.1" });
     url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   });
@@ -93,7 +95,7 @@ describe("Socket.IO auth", () => {
         socketId: client.id,
         serverTime: expect.any(String),
       });
-      const [serverSocket] = await app.io.in(client.id!).fetchSockets();
+      const [serverSocket] = await app.io.local.in(client.id!).fetchSockets();
       expect(serverSocket?.data.principal).toMatchObject({
         kind: "dispatcher",
         dispatcher: { id: dispatcher.id },
@@ -151,7 +153,7 @@ describe("Socket.IO auth", () => {
 
   describe("Redis adapter", () => {
     it("lets another server instance see this instance's sockets", async () => {
-      const other = await buildTestApp();
+      const other = await buildTestApp({}, { socketChannel });
       try {
         const dispatcher = await createDispatcher(app);
         const client = open({
@@ -203,7 +205,7 @@ describe("Socket.IO auth", () => {
       expect(disconnected).toBe(false);
       expect(client.connected).toBe(true);
       expect(client.id).toBe(socketId);
-      const [serverSocket] = await app.io.in(socketId!).fetchSockets();
+      const [serverSocket] = await app.io.local.in(socketId!).fetchSockets();
       expect(serverSocket).toBeDefined();
     });
 
@@ -262,7 +264,7 @@ describe("Socket.IO auth", () => {
       );
 
       expect(ack).toEqual({ ok: false, error: SOCKET_UNAUTHORIZED });
-      const [serverSocket] = await app.io.in(client.id!).fetchSockets();
+      const [serverSocket] = await app.io.local.in(client.id!).fetchSockets();
       expect(serverSocket?.data.principal).toMatchObject({
         kind: "dispatcher",
         dispatcher: { id: alice.id },

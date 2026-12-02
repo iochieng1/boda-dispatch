@@ -707,6 +707,33 @@ describe("jobs", () => {
         headers: auth,
       });
 
+    /**
+     * Reads every page since `since`, keeping only the jobs in `mine`: other
+     * test files write jobs to the same database at the same time.
+     * `afterPage` runs after each page, with the ids that page returned.
+     */
+    const walk = async (
+      since: string,
+      mine: readonly Job[],
+      limit = 100,
+      afterPage: (ids: string[]) => Promise<void> = async () => {},
+    ) => {
+      const ids = new Set(mine.map((j) => j.id));
+      const seen: Job[] = [];
+      let cursor: string | null = null;
+      do {
+        const res = await changes(
+          `since=${encodeURIComponent(since)}&limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+        );
+        expect(res.statusCode).toBe(200);
+        const page: JobChangesPage = res.json<JobChangesPage>();
+        seen.push(...page.jobs.filter((j) => ids.has(j.id)));
+        await afterPage(page.jobs.map((j) => j.id));
+        cursor = page.nextCursor;
+      } while (cursor);
+      return seen;
+    };
+
     it("returns jobs touched since a moment, oldest change first", async () => {
       const first = await create();
       const second = await create();
@@ -715,32 +742,19 @@ describe("jobs", () => {
       await patch(first.id, { status: "ASSIGNED", assignedRiderId: rider });
       const third = await create();
 
-      const res = await changes(`since=${encodeURIComponent(since)}`);
+      const seen = await walk(since, [first, second, third]);
 
-      expect(res.statusCode).toBe(200);
-      const page = res.json<JobPage>();
-      expect(page.jobs.map((j) => j.id)).toEqual([first.id, third.id]);
-      expect(page.jobs[0]).toMatchObject({ status: "ASSIGNED", version: 2 });
-      expect(page.jobs.map((j) => j.id)).not.toContain(second.id);
-      expect(page.nextCursor).toBeNull();
+      expect(seen.map((j) => j.id)).toEqual([first.id, third.id]);
+      expect(seen[0]).toMatchObject({ status: "ASSIGNED", version: 2 });
     });
 
     it("pages with a cursor without skipping or repeating a job", async () => {
       const since = new Date().toISOString();
       const made = [await create(), await create(), await create()];
 
-      const seen: string[] = [];
-      let cursor: string | null = null;
-      do {
-        const res = await changes(
-          `since=${encodeURIComponent(since)}&limit=2${cursor ? `&cursor=${cursor}` : ""}`,
-        );
-        const page: JobChangesPage = res.json<JobChangesPage>();
-        seen.push(...page.jobs.map((j) => j.id));
-        cursor = page.nextCursor;
-      } while (cursor);
+      const seen = await walk(since, made, 2);
 
-      expect(seen).toEqual(made.map((j) => j.id));
+      expect(seen.map((j) => j.id)).toEqual(made.map((j) => j.id));
     });
 
     it("does not skip jobs when the cursor's job is edited between pages", async () => {
@@ -752,20 +766,18 @@ describe("jobs", () => {
       ] as [Job, Job, Job];
       const rider = await createRider();
 
-      const page1 = (
-        await changes(`since=${encodeURIComponent(since)}&limit=1`)
-      ).json<JobChangesPage>();
-      expect(page1.jobs.map((j) => j.id)).toEqual([first.id]);
-      // The job the cursor points at changes before the next page is read.
-      await patch(first.id, { status: "ASSIGNED", assignedRiderId: rider });
+      // One job per page. As soon as a page ends on `first` (the cursor now
+      // points at it), `first` changes before the next page is read.
+      let edited = false;
+      const seen = await walk(since, [first, second, third], 1, async (ids) => {
+        if (!edited && ids.includes(first.id)) {
+          edited = true;
+          await patch(first.id, { status: "ASSIGNED", assignedRiderId: rider });
+        }
+      });
 
-      const page2 = (
-        await changes(
-          `since=${encodeURIComponent(since)}&cursor=${encodeURIComponent(page1.nextCursor!)}`,
-        )
-      ).json<JobChangesPage>();
-
-      expect(page2.jobs.map((j) => j.id)).toEqual([
+      expect(seen.map((j) => j.id)).toEqual([
+        first.id,
         second.id,
         third.id,
         first.id,

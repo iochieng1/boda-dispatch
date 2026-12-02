@@ -47,11 +47,20 @@ export type BuildAppOptions = {
   rateLimitPrefix?: string;
   /** Replaces the configured SMS provider (tests capture messages). */
   sms?: SmsSender;
+  /**
+   * Socket.IO adapter channel in Redis. Instances on the same channel relay
+   * events to each other (production: all of them); tests keep apart.
+   */
+  socketChannel?: string;
 };
 
 export const buildApp = async (
   config: Config,
-  { rateLimitPrefix = "ratelimit:login", sms }: BuildAppOptions = {},
+  {
+    rateLimitPrefix = "ratelimit:login",
+    sms,
+    socketChannel,
+  }: BuildAppOptions = {},
 ) => {
   const app = Fastify({
     trustProxy: config.TRUST_PROXY,
@@ -137,7 +146,7 @@ export const buildApp = async (
   app.decorate("authenticate", authenticate);
   app.decorate("authenticateRider", authenticateRider);
 
-  app.decorate("io", attachSocketServer(app, redis));
+  app.decorate("io", attachSocketServer(app, redis, socketChannel));
 
   // Expired tokens are already rejected; this just keeps the table small.
   const purgeTimer = setInterval(() => {
