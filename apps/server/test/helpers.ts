@@ -29,8 +29,11 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
 export class FakeSms implements SmsSender {
   sent: { to: string; message: string }[] = [];
   failNext = false;
+  /** Makes each send take this long, like a slow provider. */
+  delayMs = 0;
 
   async send(to: string, message: string) {
+    if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
     if (this.failNext) {
       this.failNext = false;
       throw new Error("SMS provider down");
@@ -41,6 +44,21 @@ export class FakeSms implements SmsSender {
   /** The newest message to `to`. */
   lastTo(to: string) {
     return this.sent.findLast((m) => m.to === to);
+  }
+
+  /**
+   * The code in the next message to `to` after `after` messages were sent.
+   * Codes are texted after the API has answered, so this waits for it.
+   */
+  async codeTo(to: string, after: number, timeoutMs = 3_000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const message = this.sent.slice(after).findLast((m) => m.to === to);
+      const code = /\b(\d{6})\b/.exec(message?.message ?? "")?.[1];
+      if (code) return code;
+      if (Date.now() > deadline) throw new Error(`No code was texted to ${to}`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
   }
 }
 
@@ -115,6 +133,7 @@ export const createRider = async (
  */
 export const loginRider = async (app: App, phone: string) => {
   const sms = app.sms as FakeSms;
+  const before = sms.sent.length;
   const asked = await app.inject({
     method: "POST",
     url: "/v1/rider/auth/code",
@@ -123,8 +142,7 @@ export const loginRider = async (app: App, phone: string) => {
   if (asked.statusCode !== 202) {
     throw new Error(`Code request failed: ${asked.statusCode} ${asked.body}`);
   }
-  const code = /\b(\d{6})\b/.exec(sms.lastTo(phone)?.message ?? "")?.[1];
-  if (!code) throw new Error(`No code was texted to ${phone}`);
+  const code = await sms.codeTo(phone, before);
   const res = await app.inject({
     method: "POST",
     url: "/v1/rider/auth/login",

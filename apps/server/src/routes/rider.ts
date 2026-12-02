@@ -57,9 +57,23 @@ const riderAuthRoutes: FastifyPluginAsync = async (app) => {
     rider,
   });
 
+  /** Looks the phone up and, if it is a rider's, texts them a new code. */
+  const sendCode = async (phone: string) => {
+    const rider = await findRiderByPhone(app.db, phone);
+    if (!rider) return;
+    const code = await app.riderCodes.issue(rider.phone);
+    const minutes = Math.round(app.config.RIDER_CODE_TTL_SECONDS / 60);
+    await app.sms.send(
+      rider.phone,
+      `Your Boda Dispatch code is ${code}. It expires in ${minutes} min. Don't share it.`,
+    );
+  };
+
   /**
    * Texts a code to the phone if it is a rider's. Always 202 (after the rate
-   * limit), so nobody learns which numbers belong to riders.
+   * limit), so nobody learns which numbers belong to riders. The lookup and
+   * the SMS run after the reply: answering only once they finished would
+   * let response times tell riders' numbers (an SMS call is slow) apart.
    */
   app.post("/code", async (request, reply) => {
     const body = parseInput(requestRiderCodeInputSchema, request.body, reply);
@@ -68,21 +82,12 @@ const riderAuthRoutes: FastifyPluginAsync = async (app) => {
     const limit = await app.riderCodeLimiter(request.ip, body.phone);
     if (!limit.allowed) return tooManyAttempts(reply, limit.retryAfterSeconds);
 
-    const rider = await findRiderByPhone(app.db, body.phone);
-    if (rider) {
-      const code = await app.riderCodes.issue(rider.phone);
-      const minutes = Math.round(app.config.RIDER_CODE_TTL_SECONDS / 60);
-      try {
-        await app.sms.send(
-          rider.phone,
-          `Your Boda Dispatch code is ${code}. It expires in ${minutes} min. Don't share it.`,
-        );
-      } catch (err) {
-        // The rider can ask again; the caller still learns nothing.
-        request.log.error({ err }, "Failed to send rider sign-in code");
-      }
-    }
-    return reply.code(202).send({ statusCode: 202, message: "Code sent" });
+    await reply.code(202).send({ statusCode: 202, message: "Code sent" });
+    sendCode(body.phone).catch((err: unknown) =>
+      // The rider can ask again; the caller learns nothing either way.
+      request.log.error({ err }, "Failed to send rider sign-in code"),
+    );
+    return reply;
   });
 
   app.post("/login", async (request, reply) => {

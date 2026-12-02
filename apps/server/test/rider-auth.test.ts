@@ -27,13 +27,18 @@ describe("rider sign-in", () => {
     await app.close();
   });
 
-  const askCode = (phone: string, ip = "127.0.0.1") =>
-    app.inject({
+  /** Messages sent before the latest code request, by normalised phone. */
+  const sentBefore = new Map<string, number>();
+
+  const askCode = (phone: string, ip = "127.0.0.1") => {
+    sentBefore.set(`254${phone.slice(-9)}`, sms.sent.length);
+    return app.inject({
       method: "POST",
       url: "/v1/rider/auth/code",
       payload: { phone },
       remoteAddress: ip,
     });
+  };
 
   const login = (phone: string, code: string) =>
     app.inject({
@@ -42,8 +47,9 @@ describe("rider sign-in", () => {
       payload: { phone, code },
     });
 
+  /** The code texted for the latest request (sent after the reply). */
   const codeFor = (phone: string) =>
-    /\b(\d{6})\b/.exec(sms.lastTo(phone)?.message ?? "")?.[1];
+    sms.codeTo(phone, sentBefore.get(phone) ?? 0);
 
   /** A code that isn't the one just sent. */
   const wrong = (code: string) => (code === "000000" ? "111111" : "000000");
@@ -55,13 +61,28 @@ describe("rider sign-in", () => {
     const res = await askCode(local);
 
     expect(res.statusCode).toBe(202);
-    expect(codeFor(rider.phone)).toMatch(/^\d{6}$/);
+    expect(await codeFor(rider.phone)).toMatch(/^\d{6}$/);
+  });
+
+  it("answers before the SMS is sent, so timing doesn't reveal riders", async () => {
+    const rider = await createRider(app);
+    sms.delayMs = 1_000;
+    try {
+      const started = Date.now();
+      const res = await askCode(rider.phone);
+      expect(res.statusCode).toBe(202);
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(await codeFor(rider.phone)).toMatch(/^\d{6}$/);
+    } finally {
+      sms.delayMs = 0;
+    }
   });
 
   it("answers 202 for a number that isn't a rider's, and texts nothing", async () => {
     const phone = randomPhone();
     const res = await askCode(phone);
     expect(res.statusCode).toBe(202);
+    await new Promise((r) => setTimeout(r, 200));
     expect(sms.lastTo(phone)).toBeUndefined();
   });
 
@@ -78,7 +99,7 @@ describe("rider sign-in", () => {
   it("signs the rider in with the code, once", async () => {
     const rider = await createRider(app, { name: "Achieng" });
     await askCode(rider.phone);
-    const code = codeFor(rider.phone)!;
+    const code = await codeFor(rider.phone);
 
     const res = await login(rider.phone, code);
 
@@ -95,7 +116,7 @@ describe("rider sign-in", () => {
   it("refuses a wrong code, and ends the code after too many misses", async () => {
     const rider = await createRider(app);
     await askCode(rider.phone);
-    const code = codeFor(rider.phone)!;
+    const code = await codeFor(rider.phone);
 
     for (let i = 0; i < 5; i++) {
       const res = await login(rider.phone, wrong(code));
@@ -109,9 +130,9 @@ describe("rider sign-in", () => {
   it("only accepts the newest code", async () => {
     const rider = await createRider(app);
     await askCode(rider.phone);
-    const first = codeFor(rider.phone)!;
+    const first = await codeFor(rider.phone);
     await askCode(rider.phone);
-    const second = codeFor(rider.phone)!;
+    const second = await codeFor(rider.phone);
 
     if (first !== second) {
       expect((await login(rider.phone, first)).statusCode).toBe(401);
@@ -131,7 +152,7 @@ describe("rider sign-in", () => {
         url: "/v1/rider/auth/code",
         payload: { phone: rider.phone },
       });
-      const code = codeFor(rider.phone)!;
+      const code = await codeFor(rider.phone);
       // Expire it now rather than waiting.
       const [key] = await shortApp.redis.keys(`*rider-otp:${rider.phone}`);
       await shortApp.redis.pexpire(key!, 1);
