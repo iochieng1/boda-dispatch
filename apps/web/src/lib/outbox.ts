@@ -233,7 +233,18 @@ export const withPendingEdits = (
       ...(dropoff && { dropoff }),
       ...(parcelDescription !== undefined && { parcelDescription }),
       ...(status && { status }),
-      ...(assignedRiderId && { assignedRiderId }),
+      ...(assignedRiderId && {
+        assignedRiderId,
+        assignedAt: mutation.queuedAt,
+        acceptedAt: null,
+        declinedByRiderId: null,
+      }),
+      // Back to CREATED: the rider is taken off it.
+      ...(status === "CREATED" && {
+        assignedRiderId: null,
+        assignedAt: null,
+        acceptedAt: null,
+      }),
     };
   }
   return shown;
