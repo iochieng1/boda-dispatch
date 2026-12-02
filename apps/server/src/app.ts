@@ -74,6 +74,25 @@ export const buildApp = async (
     },
   });
 
+  // A POST whose body is optional (cancel, accept, decline) may arrive as
+  // "Content-Type: application/json" with no body, which Fastify's parser
+  // refuses. Treat it as no body; anything else goes to the default parser,
+  // with its prototype-poisoning checks.
+  const jsonParser = app.getDefaultJsonParser("error", "error");
+  app.removeContentTypeParser("application/json");
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "string" },
+    (request, body, done) => {
+      const text = body.toString();
+      if (text === "") {
+        done(null, undefined);
+        return;
+      }
+      jsonParser(request, text, done);
+    },
+  );
+
   const { db, sql } = createDb(config.DATABASE_URL);
   const redis = new Redis(config.REDIS_URL, { maxRetriesPerRequest: 2 });
   redis.on("error", (err) => app.log.error({ err }, "Redis error"));

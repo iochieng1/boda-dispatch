@@ -277,6 +277,20 @@ describe("riders and their jobs", () => {
       }
     });
 
+    it("accepts with an empty JSON body, as fetch sends it", async () => {
+      const me = await signIn();
+      const job = await assignTo(me.rider.id);
+
+      const res = await app.inject({
+        method: "POST",
+        url: `/v1/rider/jobs/${job.id}/accept`,
+        headers: { ...me.auth, "content-type": "application/json" },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json<Job>().acceptedAt).not.toBeNull();
+    });
+
     it("replays an accept once", async () => {
       const me = await signIn();
       const job = await assignTo(me.rider.id);
