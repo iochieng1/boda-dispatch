@@ -8,6 +8,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -48,19 +49,32 @@ export function RidersProvider({ children }: { children: ReactNode }) {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const upsert = useCallback(
-    (rider: Rider) => setById((all) => ({ ...all, [rider.id]: rider })),
-    [],
-  );
+  const upsert = useCallback((rider: Rider) => {
+    changedDuringReload.current?.set(rider.id, rider);
+    setById((all) => ({ ...all, [rider.id]: rider }));
+  }, []);
+
+  // Riders changed by events while a reload is in flight: the fetched list
+  // may predate them, so they are put back on top of it.
+  const changedDuringReload = useRef<Map<string, Rider> | null>(null);
 
   const reload = useCallback(async () => {
+    const changed = new Map<string, Rider>();
+    changedDuringReload.current = changed;
     try {
       const riders = await fetchRiders();
-      setById(Object.fromEntries(riders.map((r) => [r.id, r])));
+      setById({
+        ...Object.fromEntries(riders.map((r) => [r.id, r])),
+        ...Object.fromEntries(changed),
+      });
       setLoaded(true);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load riders");
+    } finally {
+      if (changedDuringReload.current === changed) {
+        changedDuringReload.current = null;
+      }
     }
   }, []);
 

@@ -83,7 +83,11 @@ export const formatPhone = (phone: string) =>
     ? `0${phone.slice(3, 6)} ${phone.slice(6, 9)} ${phone.slice(9)}`
     : phone;
 
-/** A rider is busy if marked so, or if the board shows them on a job. */
+/**
+ * Riders the board shows on a job. Only a hint for the picker: the board
+ * holds the newest jobs, so a rider on an older open job isn't seen here,
+ * and the server is what refuses a busy rider (409 RIDER_BUSY).
+ */
 export const busyRiderIds = (jobs: readonly Job[]) =>
   new Set(
     jobs

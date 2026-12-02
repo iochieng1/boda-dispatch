@@ -233,9 +233,11 @@ export const withPendingEdits = (
       ...(dropoff && { dropoff }),
       ...(parcelDescription !== undefined && { parcelDescription }),
       ...(status && { status }),
+      // Not assigned on the server yet, and the rider hasn't been told, so
+      // no assignedAt: the board doesn't count it towards "overdue".
       ...(assignedRiderId && {
         assignedRiderId,
-        assignedAt: mutation.queuedAt,
+        assignedAt: null,
         acceptedAt: null,
         declinedByRiderId: null,
       }),

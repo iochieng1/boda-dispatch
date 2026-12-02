@@ -371,7 +371,7 @@ describe("withPendingEdits", () => {
     expect(withPendingEdits(server, [assign])).toMatchObject({
       status: "ASSIGNED",
       assignedRiderId: rider,
-      assignedAt: assign.queuedAt,
+      assignedAt: null,
       acceptedAt: null,
       declinedByRiderId: null,
     });

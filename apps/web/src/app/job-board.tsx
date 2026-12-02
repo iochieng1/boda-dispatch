@@ -34,13 +34,23 @@ const COLUMN_TITLES: Record<JobStatus, string> = {
 /** How often the board re-checks "assigned N min ago" and overdue jobs. */
 const CLOCK_MS = 30_000;
 
-const useNow = () => {
+/**
+ * The server's time, ticking. assignedAt is the server's clock, so overdue
+ * is measured on it: a dispatcher PC whose clock is off would otherwise flag
+ * new jobs at once, or never. The offset comes from server:hello.
+ */
+const useServerNow = () => {
+  const { hello } = useConnection();
+  const [offset, setOffset] = useState(0);
+  useEffect(() => {
+    if (hello) setOffset(Date.parse(hello.serverTime) - Date.now());
+  }, [hello]);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), CLOCK_MS);
     return () => clearInterval(timer);
   }, []);
-  return now;
+  return now + offset;
 };
 
 /**
@@ -56,7 +66,7 @@ export function JobBoard() {
   const [loaded, setLoaded] = useState(false);
   const boardRef = useRef(board);
   const [cards, setCards] = useState<Record<string, CardState>>({});
-  const now = useNow();
+  const now = useServerNow();
   const updateCard = useCallback(
     (id: string, change: Partial<CardState>) =>
       setCards((all) => {
