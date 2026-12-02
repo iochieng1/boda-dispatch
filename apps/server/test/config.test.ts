@@ -22,7 +22,25 @@ describe("loadConfig", () => {
       TRUST_PROXY: false,
       REFRESH_REUSE_GRACE_SECONDS: 30,
       CORS_ORIGINS: ["http://localhost:3000"],
+      SMS_PROVIDER: "console",
+      RIDER_CODE_TTL_SECONDS: 300,
+      RIDER_CODE_MAX_ATTEMPTS: 5,
+      RIDER_CODE_MAX_PER_PHONE: 5,
     });
+  });
+
+  it("needs Africa's Talking credentials to use it", () => {
+    expect(() =>
+      loadConfig({ ...validEnv, SMS_PROVIDER: "africastalking" }),
+    ).toThrow(/AFRICASTALKING_USERNAME.*\n.*AFRICASTALKING_API_KEY/);
+    expect(
+      loadConfig({
+        ...validEnv,
+        SMS_PROVIDER: "africastalking",
+        AFRICASTALKING_USERNAME: "sandbox",
+        AFRICASTALKING_API_KEY: "key",
+      }).SMS_PROVIDER,
+    ).toBe("africastalking");
   });
 
   it("coerces PORT to a number", () => {
