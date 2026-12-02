@@ -64,15 +64,19 @@ export const dispatchers = pgTable(
 /**
  * Rotating refresh tokens. Each login starts a family; every refresh marks the
  * presented token used and issues its successor in the same family. Presenting
- * a used token means it was copied, so the whole family is revoked.
+ * a used token means it was copied, so the whole family is revoked. A token
+ * belongs to a dispatcher or to a rider, never both.
  */
 export const refreshTokens = pgTable(
   "refresh_tokens",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    dispatcherId: uuid("dispatcher_id")
-      .notNull()
-      .references(() => dispatchers.id, { onDelete: "cascade" }),
+    dispatcherId: uuid("dispatcher_id").references(() => dispatchers.id, {
+      onDelete: "cascade",
+    }),
+    riderId: uuid("rider_id").references(() => riders.id, {
+      onDelete: "cascade",
+    }),
     familyId: uuid("family_id").notNull(),
     // SHA-256 of the token: a database leak can't be replayed.
     tokenHash: text("token_hash").notNull().unique(),
@@ -84,6 +88,13 @@ export const refreshTokens = pgTable(
   (t) => [
     index("refresh_tokens_family_idx").on(t.familyId),
     index("refresh_tokens_dispatcher_idx").on(t.dispatcherId),
+    index("refresh_tokens_rider_idx")
+      .on(t.riderId)
+      .where(sql`${t.riderId} is not null`),
+    check(
+      "refresh_tokens_one_owner",
+      sql`num_nonnulls(${t.dispatcherId}, ${t.riderId}) = 1`,
+    ),
   ],
 );
 
@@ -100,6 +111,12 @@ export const jobs = pgTable(
     parcelDescription: text("parcel_description").notNull(),
     status: jobStatus("status").notNull().default("CREATED"),
     assignedRiderId: uuid("assigned_rider_id").references(() => riders.id),
+    // When the current rider was assigned and when they accepted; both null
+    // while nobody is assigned. The board flags a job not accepted in time.
+    assignedAt: timestamp("assigned_at", { withTimezone: true }),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    // Who last declined it, so the board can say so until it is reassigned.
+    declinedByRiderId: uuid("declined_by_rider_id").references(() => riders.id),
     /**
      * Optimistic concurrency control. Every write is a compare-and-swap:
      *
@@ -134,6 +151,11 @@ export const jobs = pgTable(
     check(
       "jobs_rider_required_when_active",
       sql`${t.status} not in ('ASSIGNED', 'PICKED_UP', 'DELIVERED') or ${t.assignedRiderId} is not null`,
+    ),
+    // A new job waiting for a rider has none.
+    check(
+      "jobs_no_rider_when_created",
+      sql`${t.status} <> 'CREATED' or ${t.assignedRiderId} is null`,
     ),
     // The live board: open jobs, newest first.
     index("jobs_status_created_idx").on(t.status, t.createdAt),
