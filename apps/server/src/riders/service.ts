@@ -4,10 +4,10 @@ import type {
   RiderStatus,
   UpdateRiderInput,
 } from "@boda-dispatch/shared";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 
 import type { Database } from "../db/client.js";
-import { riders } from "../db/schema.js";
+import { refreshTokens, riders } from "../db/schema.js";
 
 export type RiderRow = typeof riders.$inferSelect;
 
@@ -105,6 +105,16 @@ export const updateRider = async (
         .set(set)
         .where(eq(riders.id, id))
         .returning();
+      // A new number usually means a lost or stolen phone: sign the rider
+      // out everywhere. Access tokens left expire within 15 minutes.
+      if (set.phone !== undefined && set.phone !== current.phone) {
+        await tx
+          .update(refreshTokens)
+          .set({ revokedAt: sql`now()` })
+          .where(
+            and(eq(refreshTokens.riderId, id), isNull(refreshTokens.revokedAt)),
+          );
+      }
       return { kind: "ok", rider: toRider(row!), changed };
     });
   } catch (err) {

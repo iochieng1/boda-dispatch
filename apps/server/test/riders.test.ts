@@ -6,6 +6,7 @@ import {
   buildTestApp,
   createDispatcher,
   loginAs,
+  loginRider,
   randomPhone,
 } from "./helpers.js";
 
@@ -125,6 +126,27 @@ describe("riders (dispatcher side)", () => {
       phone,
       status: "AVAILABLE",
     });
+  });
+
+  it("signs the rider out everywhere when their phone changes", async () => {
+    const rider = await add();
+    const { refresh_token } = await loginRider(app, rider.phone);
+
+    await patch(rider.id, { name: "Same phone" });
+    const kept = await app.inject({
+      method: "POST",
+      url: "/v1/rider/auth/refresh",
+      payload: { refresh_token },
+    });
+    expect(kept.statusCode).toBe(200);
+
+    await patch(rider.id, { phone: randomPhone() });
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/rider/auth/refresh",
+      payload: { refresh_token: kept.json().refresh_token },
+    });
+    expect(res.statusCode).toBe(401);
   });
 
   it("refuses an edit to a phone another rider has (409)", async () => {
