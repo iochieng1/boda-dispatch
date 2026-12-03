@@ -26,6 +26,7 @@ describe("loadConfig", () => {
       RIDER_CODE_TTL_SECONDS: 300,
       RIDER_CODE_MAX_ATTEMPTS: 5,
       RIDER_CODE_MAX_PER_PHONE: 5,
+      RIDER_MAX_REQUESTS_PER_IP: 300,
     });
   });
 

@@ -60,6 +60,11 @@ const envSchema = z
     RIDER_CODE_TTL_SECONDS: z.coerce.number().int().min(30).default(300),
     RIDER_CODE_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
     RIDER_CODE_MAX_PER_PHONE: z.coerce.number().int().positive().default(5),
+    // Rider code requests and sign-ins per IP per LOGIN_RATE_WINDOW_SECONDS.
+    // Higher than dispatchers' cap: riders are on mobile data, where a
+    // carrier puts many phones behind one public address (CGNAT), and the
+    // per-phone limits already stop guessing.
+    RIDER_MAX_REQUESTS_PER_IP: z.coerce.number().int().positive().default(300),
   })
   .superRefine((env, ctx) => {
     if (env.SMS_PROVIDER === "africastalking") {

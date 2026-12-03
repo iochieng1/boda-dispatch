@@ -21,6 +21,7 @@ export const testConfig = (overrides: Partial<Config> = {}): Config => ({
     REFRESH_REUSE_GRACE_SECONDS: "0",
     // Many logins come from 127.0.0.1; the limiter has its own tests.
     LOGIN_MAX_ATTEMPTS_PER_IP: "10000",
+    RIDER_MAX_REQUESTS_PER_IP: "10000",
   }),
   ...overrides,
 });
