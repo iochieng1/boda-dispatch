@@ -51,6 +51,24 @@ describe("rebaseJobEdit", () => {
     });
   });
 
+  it("asks before unassigning a rider who accepted meanwhile", () => {
+    const assigned = moved({
+      status: "ASSIGNED",
+      assignedRiderId: riderA,
+      assignedAt: "2026-11-26T09:01:00.000Z",
+    });
+    const accepted: Job = {
+      ...assigned,
+      acceptedAt: "2026-11-26T09:07:00.000Z",
+      version: assigned.version + 1,
+    };
+
+    expect(rebaseJobEdit(assigned, accepted, { status: "CREATED" })).toEqual({
+      kind: "conflict",
+      fields: ["status"],
+    });
+  });
+
   it("flags both sides changing the same field differently", () => {
     const latest = moved({ parcelDescription: "Box" });
     expect(rebaseJobEdit(base, latest, { parcelDescription: "Bag" })).toEqual({
