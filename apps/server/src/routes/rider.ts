@@ -62,7 +62,8 @@ const riderAuthRoutes: FastifyPluginAsync = async (app) => {
     const rider = await findRiderByPhone(app.db, phone);
     if (!rider) return;
     const code = await app.riderCodes.issue(rider.phone);
-    const minutes = Math.round(app.config.RIDER_CODE_TTL_SECONDS / 60);
+    // Rounded up, so a 30-second code doesn't say "expires in 0 min".
+    const minutes = Math.ceil(app.config.RIDER_CODE_TTL_SECONDS / 60);
     await app.sms.send(
       rider.phone,
       `Your Boda Dispatch code is ${code}. It expires in ${minutes} min. Don't share it.`,
