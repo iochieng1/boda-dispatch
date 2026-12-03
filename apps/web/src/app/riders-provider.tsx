@@ -49,20 +49,28 @@ export function RidersProvider({ children }: { children: ReactNode }) {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Riders changed by events while a reload is in flight: the fetched list
+  // may predate them, so they are put back on top of it. Every reload in
+  // flight collects them, since any of them may be the one that lands.
+  const changedDuringReload = useRef(new Set<Map<string, Rider>>());
+  // Only the latest reload's result is used: an earlier, slower one would
+  // put older data back over it.
+  const latestReload = useRef(0);
+
   const upsert = useCallback((rider: Rider) => {
-    changedDuringReload.current?.set(rider.id, rider);
+    for (const changed of changedDuringReload.current) {
+      changed.set(rider.id, rider);
+    }
     setById((all) => ({ ...all, [rider.id]: rider }));
   }, []);
 
-  // Riders changed by events while a reload is in flight: the fetched list
-  // may predate them, so they are put back on top of it.
-  const changedDuringReload = useRef<Map<string, Rider> | null>(null);
-
   const reload = useCallback(async () => {
+    const id = ++latestReload.current;
     const changed = new Map<string, Rider>();
-    changedDuringReload.current = changed;
+    changedDuringReload.current.add(changed);
     try {
       const riders = await fetchRiders();
+      if (id !== latestReload.current) return;
       setById({
         ...Object.fromEntries(riders.map((r) => [r.id, r])),
         ...Object.fromEntries(changed),
@@ -70,11 +78,10 @@ export function RidersProvider({ children }: { children: ReactNode }) {
       setLoaded(true);
       setError(null);
     } catch (err) {
+      if (id !== latestReload.current) return;
       setError(err instanceof Error ? err.message : "Could not load riders");
     } finally {
-      if (changedDuringReload.current === changed) {
-        changedDuringReload.current = null;
-      }
+      changedDuringReload.current.delete(changed);
     }
   }, []);
 
