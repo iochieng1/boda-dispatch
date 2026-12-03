@@ -159,6 +159,12 @@ function RiderForm({
   );
 }
 
+const draftOf = (rider: Rider): Draft => ({
+  name: rider.name,
+  phone: formatPhone(rider.phone),
+  status: rider.status,
+});
+
 const emptyDraft: Draft = { name: "", phone: "", status: "OFFLINE" };
 
 /** The Riders page: add riders, see who's on call, and edit them. */
@@ -172,15 +178,25 @@ export function RiderManager() {
     setFormKey((k) => k + 1);
   };
 
+  // The values an edit form opened with. Later `rider:updated` events
+  // don't change the form, so comparing with them (not the rider's latest
+  // values) sends only what the dispatcher changed, and an edit doesn't undo
+  // a status the rider set from the app meanwhile.
+  const [opened, setOpened] = useState<Draft | null>(null);
+
+  const startEditing = (rider: Rider) => {
+    setOpened(draftOf(rider));
+    setEditing(rider.id);
+  };
+
   const save = (rider: Rider) => async (draft: Draft) => {
-    // Send only what changed, so an edit doesn't undo a status the rider
-    // just set from the app.
+    const before = opened ?? draftOf(rider);
     const changed = Object.fromEntries(
       (["name", "phone", "status"] as const)
         .filter((key) =>
           key === "phone"
-            ? parse(draft).input?.phone !== rider.phone
-            : draft[key] !== rider[key],
+            ? parse(draft).input?.phone !== parse(before).input?.phone
+            : draft[key] !== before[key],
         )
         .map((key) => [key, draft[key]]),
     );
@@ -235,11 +251,7 @@ export function RiderManager() {
             >
               {editing === rider.id ? (
                 <RiderForm
-                  initial={{
-                    name: rider.name,
-                    phone: formatPhone(rider.phone),
-                    status: rider.status,
-                  }}
+                  initial={opened ?? draftOf(rider)}
                   submitLabel="Save"
                   onSubmit={save(rider)}
                   onCancel={() => setEditing(null)}
@@ -258,7 +270,7 @@ export function RiderManager() {
                     </span>
                     <button
                       className="underline"
-                      onClick={() => setEditing(rider.id)}
+                      onClick={() => startEditing(rider)}
                     >
                       Edit
                     </button>
