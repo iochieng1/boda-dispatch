@@ -16,6 +16,7 @@ import {
 } from "@/lib/job-board";
 import { fetchJobChanges, fetchRecentJobs } from "@/lib/jobs";
 import { jobIdOf, type QueuedMutation, withPendingEdits } from "@/lib/outbox";
+import { busyRiderIds } from "@/lib/riders";
 
 import { type CardState, idleCard, JobCard } from "./job-card";
 import { useOutbox } from "./outbox-provider";
@@ -28,6 +29,28 @@ const COLUMN_TITLES: Record<JobStatus, string> = {
   PICKED_UP: "Picked up",
   DELIVERED: "Delivered",
   CANCELLED: "Cancelled",
+};
+
+/** How often the board re-checks "assigned N min ago" and overdue jobs. */
+const CLOCK_MS = 30_000;
+
+/**
+ * The server's time, ticking. assignedAt is the server's clock, so overdue
+ * is measured on it: a dispatcher PC whose clock is off would otherwise flag
+ * new jobs at once, or never. The offset comes from server:hello.
+ */
+const useServerNow = () => {
+  const { hello } = useConnection();
+  const [offset, setOffset] = useState(0);
+  useEffect(() => {
+    if (hello) setOffset(Date.parse(hello.serverTime) - Date.now());
+  }, [hello]);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), CLOCK_MS);
+    return () => clearInterval(timer);
+  }, []);
+  return now + offset;
 };
 
 /**
@@ -43,6 +66,7 @@ export function JobBoard() {
   const [loaded, setLoaded] = useState(false);
   const boardRef = useRef(board);
   const [cards, setCards] = useState<Record<string, CardState>>({});
+  const now = useServerNow();
   const updateCard = useCallback(
     (id: string, change: Partial<CardState>) =>
       setCards((all) => {
@@ -138,6 +162,7 @@ export function JobBoard() {
   }, [board, byJob]);
 
   const columns = columnsOf(shown);
+  const busy = useMemo(() => busyRiderIds(Object.values(shown.jobs)), [shown]);
   // Changes with no card to show them on: new jobs, and jobs not loaded.
   const unplaced = mutations.filter((m) => {
     const id = jobIdOf(m);
@@ -172,6 +197,8 @@ export function JobBoard() {
                     mutations={byJob[job.id] ?? []}
                     state={cards[job.id] ?? idleCard}
                     update={(change) => updateCard(job.id, change)}
+                    now={now}
+                    busy={busy}
                   />
                 ))}
               </ul>

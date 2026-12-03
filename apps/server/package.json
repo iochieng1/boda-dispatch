@@ -14,7 +14,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx --env-file=.env src/db/migrate.ts",
     "db:studio": "drizzle-kit studio",
-    "dispatcher:create": "tsx --env-file=.env src/scripts/create-dispatcher.ts"
+    "dispatcher:create": "tsx --env-file=.env src/scripts/create-dispatcher.ts",
+    "rider:create": "tsx --env-file=.env src/scripts/create-rider.ts"
   },
   "dependencies": {
     "@boda-dispatch/shared": "0.1.0",

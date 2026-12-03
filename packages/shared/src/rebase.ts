@@ -23,8 +23,12 @@ const same = {
   dropoff: (a: Job, b: Job) => sameLocation(a.dropoff, b.dropoff),
   parcelDescription: (a: Job, b: Job) =>
     a.parcelDescription === b.parcelDescription,
+  // A rider accepting changes the assignment too: an Unassign made before
+  // the accept must go to a person, not be re-sent on its own.
   status: (a: Job, b: Job) =>
-    a.status === b.status && a.assignedRiderId === b.assignedRiderId,
+    a.status === b.status &&
+    a.assignedRiderId === b.assignedRiderId &&
+    a.acceptedAt === b.acceptedAt,
 };
 
 /** Whether `job` already has the value the edit sets for `field`. */

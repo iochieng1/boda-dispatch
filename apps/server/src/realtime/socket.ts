@@ -2,7 +2,7 @@ import { createAdapter } from "@socket.io/redis-adapter";
 import {
   type ClientToServerEvents,
   DISPATCH_ROOM,
-  type DispatcherProfile,
+  riderRoom,
   type ServerToClientEvents,
   SOCKET_UNAUTHORIZED,
   socketAuthSchema,
@@ -11,10 +11,11 @@ import type { FastifyInstance } from "fastify";
 import type { Redis } from "ioredis";
 import { Server, type Socket } from "socket.io";
 
-import { verifyAccessToken } from "../auth/authenticate.js";
+import { type Principal, verifyAnyAccessToken } from "../auth/authenticate.js";
 
 export type SocketData = {
-  dispatcher: DispatcherProfile;
+  /** A dispatcher (joins the dispatch room) or a rider (their own room). */
+  principal: Principal;
   /** When the socket's current access token expires (epoch ms). */
   tokenExpiresAt: number;
 };
@@ -34,18 +35,35 @@ type AppSocket = Socket<
   SocketData
 >;
 
+const principalId = (p: Principal) =>
+  p.kind === "dispatcher" ? p.dispatcher.id : p.rider.id;
+
+const samePrincipal = (a: Principal, b: Principal) =>
+  a.kind === b.kind && principalId(a) === principalId(b);
+
+const principalLog = (p: Principal) =>
+  p.kind === "dispatcher"
+    ? { dispatcherId: p.dispatcher.id }
+    : { riderId: p.rider.id };
+
 /**
  * Attaches Socket.IO to Fastify's HTTP server. The Redis adapter relays
  * broadcasts through Redis pub/sub, so an event emitted on one instance reaches
  * sockets connected to every other instance.
  *
  * Auth: the handshake must carry a valid access token (`auth: { token }`) or
- * the connection is refused. Access tokens are short-lived, so a connected
+ * the connection is refused. A dispatcher's socket joins the dispatch room; a
+ * rider's joins only their own room, so riders hear about their own jobs. Access tokens are short-lived, so a connected
  * client sends `auth:refresh` with its next token before the current one
  * expires; the socket (its id and rooms) stays as it is. A socket whose token
  * runs out without a refresh gets `auth:expired` and is disconnected.
  */
-export const attachSocketServer = (app: FastifyInstance, redis: Redis) => {
+export const attachSocketServer = (
+  app: FastifyInstance,
+  redis: Redis,
+  /** Redis channel prefix; instances that should share events share it. */
+  channel = "socket.io",
+) => {
   const pubClient = redis.duplicate();
   const subClient = redis.duplicate();
 
@@ -65,7 +83,7 @@ export const attachSocketServer = (app: FastifyInstance, redis: Redis) => {
   // until then the default in-memory adapter serves this instance alone.
   // ioredis re-subscribes by itself after later reconnects.
   subClient.once("ready", () => {
-    io.adapter(createAdapter(pubClient, subClient));
+    io.adapter(createAdapter(pubClient, subClient, { key: channel }));
     app.log.debug("Socket.IO Redis adapter attached");
   });
 
@@ -90,7 +108,7 @@ export const attachSocketServer = (app: FastifyInstance, redis: Redis) => {
   io.use(async (socket, next) => {
     const parsed = socketAuthSchema.safeParse(socket.handshake.auth);
     const result = parsed.success
-      ? await verifyAccessToken(app, parsed.data.token).catch((err) => {
+      ? await verifyAnyAccessToken(app, parsed.data.token).catch((err) => {
           app.log.error({ err }, "Socket auth failed");
           return undefined;
         })
@@ -100,37 +118,42 @@ export const attachSocketServer = (app: FastifyInstance, redis: Redis) => {
       return next(new Error(SOCKET_UNAUTHORIZED));
     }
 
-    socket.data.dispatcher = result.dispatcher;
+    socket.data.principal = result.principal;
     socket.data.tokenExpiresAt = result.claims.exp * 1000;
     next();
   });
 
   io.on("connection", (socket) => {
+    const { principal } = socket.data;
     app.log.debug(
-      { socketId: socket.id, dispatcherId: socket.data.dispatcher.id },
+      { socketId: socket.id, ...principalLog(principal) },
       "Socket connected",
     );
 
     scheduleExpiry(socket, socket.data.tokenExpiresAt);
-    // Every authenticated socket is a dispatcher for now; riders will get
-    // rooms of their own.
-    void socket.join(DISPATCH_ROOM);
+    void socket.join(
+      principal.kind === "dispatcher"
+        ? DISPATCH_ROOM
+        : riderRoom(principal.rider.id),
+    );
 
     socket.on("auth:refresh", async (payload, ack) => {
       if (typeof ack !== "function") return;
 
       const parsed = socketAuthSchema.safeParse(payload);
       const result = parsed.success
-        ? await verifyAccessToken(app, parsed.data.token).catch(() => undefined)
+        ? await verifyAnyAccessToken(app, parsed.data.token).catch(
+            () => undefined,
+          )
         : undefined;
 
-      // A token for a different dispatcher must not take over this socket.
-      if (!result || result.dispatcher.id !== socket.data.dispatcher.id) {
+      // A token for anyone else must not take over this socket (or its rooms).
+      if (!result || !samePrincipal(result.principal, socket.data.principal)) {
         return ack({ ok: false, error: SOCKET_UNAUTHORIZED });
       }
 
       const expiresAt = result.claims.exp * 1000;
-      socket.data.dispatcher = result.dispatcher;
+      socket.data.principal = result.principal;
       scheduleExpiry(socket, expiresAt);
       ack({ ok: true, expiresAt: new Date(expiresAt).toISOString() });
     });

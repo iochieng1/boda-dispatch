@@ -233,7 +233,20 @@ export const withPendingEdits = (
       ...(dropoff && { dropoff }),
       ...(parcelDescription !== undefined && { parcelDescription }),
       ...(status && { status }),
-      ...(assignedRiderId && { assignedRiderId }),
+      // Not assigned on the server yet, and the rider hasn't been told, so
+      // no assignedAt: the board doesn't count it towards "overdue".
+      ...(assignedRiderId && {
+        assignedRiderId,
+        assignedAt: null,
+        acceptedAt: null,
+        declinedByRiderId: null,
+      }),
+      // Back to CREATED: the rider is taken off it.
+      ...(status === "CREATED" && {
+        assignedRiderId: null,
+        assignedAt: null,
+        acceptedAt: null,
+      }),
     };
   }
   return shown;

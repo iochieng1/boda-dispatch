@@ -12,6 +12,9 @@ const base: Job = {
   parcelDescription: "Envelope",
   status: "CREATED",
   assignedRiderId: null,
+  assignedAt: null,
+  acceptedAt: null,
+  declinedByRiderId: null,
   version: 4,
   createdBy: riderA,
   createdAt: "2026-11-26T09:00:00.000Z",
@@ -45,6 +48,24 @@ describe("rebaseJobEdit", () => {
       kind: "rebased",
       edit,
       baseVersion: 5,
+    });
+  });
+
+  it("asks before unassigning a rider who accepted meanwhile", () => {
+    const assigned = moved({
+      status: "ASSIGNED",
+      assignedRiderId: riderA,
+      assignedAt: "2026-11-26T09:01:00.000Z",
+    });
+    const accepted: Job = {
+      ...assigned,
+      acceptedAt: "2026-11-26T09:07:00.000Z",
+      version: assigned.version + 1,
+    };
+
+    expect(rebaseJobEdit(assigned, accepted, { status: "CREATED" })).toEqual({
+      kind: "conflict",
+      fields: ["status"],
     });
   });
 

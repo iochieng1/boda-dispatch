@@ -34,6 +34,9 @@ const job = (n: number, overrides: Partial<Job> = {}): Job => ({
   parcelDescription: `Parcel ${n}`,
   status: "CREATED",
   assignedRiderId: null,
+  assignedAt: null,
+  acceptedAt: null,
+  declinedByRiderId: null,
   version: 1,
   createdBy: DISPATCHER,
   createdAt: "2026-11-27T08:00:00.000Z",
@@ -354,6 +357,38 @@ describe("withPendingEdits", () => {
       ...server,
       parcelDescription: "Box",
       status: "CANCELLED",
+    });
+  });
+
+  it("shows a queued assign, and a queued unassign taking the rider off", () => {
+    const rider = "00000000-0000-4000-8000-0000000000bb";
+    const server = job(1, { declinedByRiderId: rider });
+    const assign = {
+      ...editOf(server, { status: "ASSIGNED", assignedRiderId: rider }),
+      seq: 1,
+    } as QueuedMutation;
+
+    expect(withPendingEdits(server, [assign])).toMatchObject({
+      status: "ASSIGNED",
+      assignedRiderId: rider,
+      assignedAt: null,
+      acceptedAt: null,
+      declinedByRiderId: null,
+    });
+
+    const assigned = job(1, {
+      status: "ASSIGNED",
+      assignedRiderId: rider,
+      assignedAt: "2026-11-27T08:00:00.000Z",
+    });
+    const unassign = {
+      ...editOf(assigned, { status: "CREATED" }),
+      seq: 2,
+    } as QueuedMutation;
+    expect(withPendingEdits(assigned, [unassign])).toMatchObject({
+      status: "CREATED",
+      assignedRiderId: null,
+      assignedAt: null,
     });
   });
 

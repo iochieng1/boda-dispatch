@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 
 import {
@@ -34,8 +35,9 @@ describe("live job events", () => {
   const clients: ClientSocket[] = [];
 
   beforeAll(async () => {
-    a = await buildTestApp();
-    b = await buildTestApp();
+    const socketChannel = `socket.io-test-${randomUUID()}`;
+    a = await buildTestApp({}, { socketChannel });
+    b = await buildTestApp({}, { socketChannel });
     await Promise.all(
       [a, b].map((app) => app.listen({ port: 0, host: "127.0.0.1" })),
     );
@@ -75,7 +77,7 @@ describe("live job events", () => {
     });
     return {
       id: client.id!,
-      // Test files share one Redis, so other files' jobs arrive here too.
+      // Only this job's events: earlier tests here make jobs too.
       eventsFor: (jobId: string) =>
         received.filter((r) => r.payload.job.id === jobId),
     };

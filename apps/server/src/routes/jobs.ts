@@ -19,6 +19,7 @@ import {
   type ChangeJobResult,
   changeJob,
   createJob,
+  dispatcherActor,
   getJob,
   listJobChanges,
   listJobEvents,
@@ -27,16 +28,16 @@ import {
 import { publishJob } from "../realtime/publish.js";
 import { parseInput } from "./validate.js";
 
-const jobParamsSchema = z.object({ id: z.uuid() });
+export const jobParamsSchema = z.object({ id: z.uuid() });
 
-const jobNotFound = (reply: FastifyReply) =>
+export const jobNotFound = (reply: FastifyReply) =>
   reply.code(404).send({
     statusCode: 404,
     error: "Not Found",
     message: "Job not found",
   });
 
-const mutationIdReused = (reply: FastifyReply) =>
+export const mutationIdReused = (reply: FastifyReply) =>
   reply.code(400).send({
     statusCode: 400,
     error: "Bad Request",
@@ -49,7 +50,7 @@ const mutationIdReused = (reply: FastifyReply) =>
     ],
   });
 
-const sendChangeResult = (
+export const sendChangeResult = (
   app: FastifyInstance,
   reply: FastifyReply,
   result: ChangeJobResult,
@@ -57,12 +58,20 @@ const sendChangeResult = (
   switch (result.kind) {
     case "ok":
       if (result.replayed) reply.header(IDEMPOTENT_REPLAYED_HEADER, "true");
-      if (result.changed) publishJob(app, "job:updated", result.job);
+      if (result.changed) {
+        publishJob(app, "job:updated", result.job, result.previousRiderId);
+      }
       return result.job;
     case "mutation_id_reused":
       return mutationIdReused(reply);
     case "not_found":
       return jobNotFound(reply);
+    case "forbidden":
+      return reply.code(403).send({
+        statusCode: 403,
+        error: "Forbidden",
+        message: result.message,
+      });
     case "rider_not_found":
       // The route exists; it's a field that is wrong, so answer like any
       // other bad field rather than with the 404 used for a missing job.
@@ -172,7 +181,12 @@ const jobRoutes: FastifyPluginAsync = async (app) => {
     return sendChangeResult(
       app,
       reply,
-      await changeJob(app.db, request.dispatcher.id, params.id, body),
+      await changeJob(
+        app.db,
+        dispatcherActor(request.dispatcher.id),
+        params.id,
+        body,
+      ),
     );
   });
 
@@ -185,10 +199,15 @@ const jobRoutes: FastifyPluginAsync = async (app) => {
     return sendChangeResult(
       app,
       reply,
-      await changeJob(app.db, request.dispatcher.id, params.id, {
-        status: "CANCELLED",
-        ...body,
-      }),
+      await changeJob(
+        app.db,
+        dispatcherActor(request.dispatcher.id),
+        params.id,
+        {
+          status: "CANCELLED",
+          ...body,
+        },
+      ),
     );
   });
 };

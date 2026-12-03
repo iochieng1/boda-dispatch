@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
-import { and, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 
 import type { Database } from "../db/client.js";
 import { refreshTokens } from "../db/schema.js";
@@ -10,8 +10,11 @@ export const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
 type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
 type Executor = Database | Tx;
 
+/** Who a refresh token belongs to. */
+export type TokenOwner = { kind: "dispatcher" | "rider"; id: string };
+
 export type RotateResult =
-  | { ok: true; dispatcherId: string; refreshToken: string }
+  | { ok: true; owner: TokenOwner; refreshToken: string }
   | { ok: false; reason: "unknown" | "expired" | "revoked" | "reused" };
 
 /** Only the SHA-256 hash is stored, so a database leak can't be replayed. */
@@ -41,13 +44,15 @@ const revokeFamilyLocked = (tx: Tx, familyId: string) =>
 
 const insertToken = async (
   db: Executor,
-  dispatcherId: string,
+  owner: TokenOwner,
   familyId: string,
 ) => {
   // 256 bits of entropy: unguessable, so a fast hash (not argon2) is enough.
   const token = randomBytes(32).toString("base64url");
   await db.insert(refreshTokens).values({
-    dispatcherId,
+    ...(owner.kind === "dispatcher"
+      ? { dispatcherId: owner.id }
+      : { riderId: owner.id }),
     familyId,
     tokenHash: hashRefreshToken(token),
     expiresAt: sql`now() + make_interval(secs => ${REFRESH_TOKEN_TTL_SECONDS})`,
@@ -56,20 +61,34 @@ const insertToken = async (
 };
 
 /** Starts a new token family. Called on login. */
-export const issueRefreshToken = (db: Database, dispatcherId: string) =>
-  insertToken(db, dispatcherId, randomUUID());
+export const issueRefreshToken = (db: Database, owner: TokenOwner) =>
+  insertToken(db, owner, randomUUID());
 
-const findFamilyId = async (tx: Tx, tokenHash: string) => {
+/** The token's family, if it exists and belongs to that kind of user. */
+const findFamilyId = async (
+  tx: Tx,
+  tokenHash: string,
+  kind: TokenOwner["kind"],
+) => {
   const [row] = await tx
     .select({ familyId: refreshTokens.familyId })
     .from(refreshTokens)
-    .where(eq(refreshTokens.tokenHash, tokenHash))
+    .where(
+      and(
+        eq(refreshTokens.tokenHash, tokenHash),
+        kind === "dispatcher"
+          ? isNotNull(refreshTokens.dispatcherId)
+          : isNotNull(refreshTokens.riderId),
+      ),
+    )
     .limit(1);
   return row?.familyId;
 };
 
 /**
- * Consumes a refresh token and issues its successor in the same family.
+ * Consumes a refresh token and issues its successor in the same family. A
+ * token of the other kind (a rider's at the dispatcher endpoint, or the
+ * reverse) is "unknown" and left untouched.
  * Presenting a token that was already used means it was copied: the whole
  * family is revoked, including the newest token. The exception is a token
  * used less than `graceSeconds` ago: the client most likely never received
@@ -78,11 +97,14 @@ const findFamilyId = async (tx: Tx, tokenHash: string) => {
 export const rotateRefreshToken = (
   db: Database,
   token: string,
-  { graceSeconds }: { graceSeconds: number },
+  {
+    graceSeconds,
+    kind = "dispatcher",
+  }: { graceSeconds: number; kind?: TokenOwner["kind"] },
 ): Promise<RotateResult> =>
   db.transaction(async (tx) => {
     const tokenHash = hashRefreshToken(token);
-    const familyId = await findFamilyId(tx, tokenHash);
+    const familyId = await findFamilyId(tx, tokenHash, kind);
     if (!familyId) return { ok: false, reason: "unknown" };
 
     await lockFamily(tx, familyId);
@@ -91,6 +113,7 @@ export const rotateRefreshToken = (
     const [row] = await tx
       .select({
         dispatcherId: refreshTokens.dispatcherId,
+        riderId: refreshTokens.riderId,
         expired: sql<boolean>`${refreshTokens.expiresAt} <= now()`,
         usedAt: refreshTokens.usedAt,
         // clock_timestamp(), not now(): now() is when this transaction
@@ -105,10 +128,14 @@ export const rotateRefreshToken = (
     if (!row) return { ok: false, reason: "unknown" };
     if (row.revokedAt) return { ok: false, reason: "revoked" };
     if (row.expired) return { ok: false, reason: "expired" };
+    // The check constraint guarantees exactly one of them is set.
+    const owner: TokenOwner = row.dispatcherId
+      ? { kind: "dispatcher", id: row.dispatcherId }
+      : { kind: "rider", id: row.riderId! };
     if (row.usedAt) {
       if (row.usedWithinGrace) {
-        const refreshToken = await insertToken(tx, row.dispatcherId, familyId);
-        return { ok: true, dispatcherId: row.dispatcherId, refreshToken };
+        const refreshToken = await insertToken(tx, owner, familyId);
+        return { ok: true, owner, refreshToken };
       }
       await revokeFamilyLocked(tx, familyId);
       return { ok: false, reason: "reused" };
@@ -119,14 +146,21 @@ export const rotateRefreshToken = (
       .set({ usedAt: sql`now()` })
       .where(eq(refreshTokens.tokenHash, tokenHash));
 
-    const refreshToken = await insertToken(tx, row.dispatcherId, familyId);
-    return { ok: true, dispatcherId: row.dispatcherId, refreshToken };
+    const refreshToken = await insertToken(tx, owner, familyId);
+    return { ok: true, owner, refreshToken };
   });
 
-/** Revokes the family the token belongs to. Unknown tokens are a no-op. */
-export const revokeRefreshTokenFamily = (db: Database, token: string) =>
+/**
+ * Revokes the family the token belongs to. Unknown tokens, and tokens of the
+ * other kind of user, are a no-op.
+ */
+export const revokeRefreshTokenFamily = (
+  db: Database,
+  token: string,
+  kind: TokenOwner["kind"] = "dispatcher",
+) =>
   db.transaction(async (tx) => {
-    const familyId = await findFamilyId(tx, hashRefreshToken(token));
+    const familyId = await findFamilyId(tx, hashRefreshToken(token), kind);
     if (!familyId) return;
     await lockFamily(tx, familyId);
     await revokeFamilyLocked(tx, familyId);

@@ -73,7 +73,10 @@ const authRoutes: FastifyPluginAsync = async (app) => {
       return unauthorized(reply, "Invalid email or password");
     }
 
-    const refreshToken = await issueRefreshToken(app.db, dispatcher.id);
+    const refreshToken = await issueRefreshToken(app.db, {
+      kind: "dispatcher",
+      id: dispatcher.id,
+    });
     const profile = {
       id: dispatcher.id,
       email: dispatcher.email,
@@ -99,7 +102,7 @@ const authRoutes: FastifyPluginAsync = async (app) => {
     }
 
     // The FK cascades on delete, so a live token always has a dispatcher.
-    const dispatcher = await findDispatcher(app, result.dispatcherId);
+    const dispatcher = await findDispatcher(app, result.owner.id);
     if (!dispatcher) return unauthorized(reply, "Invalid refresh token");
     return reply.send(tokenPair(dispatcher, result.refreshToken));
   });
