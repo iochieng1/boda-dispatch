@@ -544,17 +544,21 @@ describe("riders and their jobs", () => {
       expect(updated).toEqual([{ job: edited }, { job: unassigned }]);
     });
 
-    it("tells dispatchers when a rider goes on call", async () => {
+    it("tells dispatchers when a rider goes on call, once", async () => {
       const me = await signIn();
       const socket = await open(dispatcherAuth.authorization);
       const riders = record(socket, "rider:updated");
 
-      await app.inject({
-        method: "PUT",
-        url: "/v1/rider/me/status",
-        payload: { status: "AVAILABLE" },
-        headers: me.auth,
-      });
+      // The app re-sends its status on resume: only the change is news.
+      for (let i = 0; i < 2; i++) {
+        const res = await app.inject({
+          method: "PUT",
+          url: "/v1/rider/me/status",
+          payload: { status: "AVAILABLE" },
+          headers: me.auth,
+        });
+        expect(res.json()).toMatchObject({ status: "AVAILABLE" });
+      }
       await settle();
 
       expect(riders).toMatchObject([

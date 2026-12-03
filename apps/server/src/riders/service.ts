@@ -135,9 +135,19 @@ export const setOwnStatus = async (
   const [row] = await db
     .update(riders)
     .set({ status })
-    .where(and(eq(riders.id, id), sql`${riders.status} <> 'BUSY'`))
+    .where(
+      and(
+        eq(riders.id, id),
+        sql`${riders.status} <> 'BUSY'`,
+        sql`${riders.status} <> ${status}`,
+      ),
+    )
     .returning();
   if (row) return { kind: "ok", rider: toRider(row), changed: true };
+  // Nothing updated: the rider is gone, held BUSY, or already has this
+  // status (the app re-sends it on resume; dispatchers needn't hear of it).
   const rider = await findRider(db, id);
-  return rider ? { kind: "held_busy", rider } : { kind: "not_found" };
+  if (!rider) return { kind: "not_found" };
+  if (rider.status === "BUSY") return { kind: "held_busy", rider };
+  return { kind: "ok", rider, changed: false };
 };
