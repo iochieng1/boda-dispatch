@@ -8,6 +8,7 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY apps/server/package.json ./apps/server/
 COPY apps/web/package.json ./apps/web/
+COPY apps/rider/package.json ./apps/rider/
 RUN npm ci --include-workspace-root \
   -w @boda-dispatch/shared -w @boda-dispatch/server
 COPY packages/shared ./packages/shared
@@ -21,6 +22,7 @@ COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY apps/server/package.json ./apps/server/
 COPY apps/web/package.json ./apps/web/
+COPY apps/rider/package.json ./apps/rider/
 RUN npm ci --omit=dev -w @boda-dispatch/shared -w @boda-dispatch/server \
   && npm cache clean --force
 COPY --from=build /app/packages/shared/dist ./packages/shared/dist

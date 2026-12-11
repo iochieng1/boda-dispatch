@@ -10,11 +10,13 @@
   "workspaces": [
     "packages/shared",
     "apps/server",
-    "apps/web"
+    "apps/web",
+    "apps/rider"
   ],
   "scripts": {
     "dev:server": "npm run dev -w @boda-dispatch/server",
     "dev:web": "npm run dev -w @boda-dispatch/web",
+    "dev:rider": "npm run start -w @boda-dispatch/rider",
     "build:shared": "npm run build -w @boda-dispatch/shared",
     "build": "npm run build --workspaces",
     "typecheck": "npm run build:shared && npm run typecheck --workspaces",

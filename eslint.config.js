@@ -9,6 +9,7 @@ export default tseslint.config(
       "**/drizzle",
       "**/coverage",
       "**/.next",
+      "**/.expo",
       "**/next-env.d.ts",
     ],
   },
@@ -21,7 +22,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/web/**/*.{ts,tsx}"],
+    files: ["apps/web/**/*.{ts,tsx}", "apps/rider/**/*.{ts,tsx}"],
     languageOptions: { globals: globals.browser },
   },
 );
