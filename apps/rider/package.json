@@ -1,0 +1,40 @@
+{
+  "name": "@boda-dispatch/rider",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Expo React Native app for boda riders with offline support.",
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "ios": "expo start --ios",
+    "eas-build-post-install": "npm run build -w @boda-dispatch/shared",
+    "prebuild": "npm run build -w @boda-dispatch/shared",
+    "build": "EXPO_NO_TELEMETRY=1 expo export --platform android",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@boda-dispatch/shared": "0.1.0",
+    "@react-native-community/netinfo": "12.0.1",
+    "expo": "^58.1.2",
+    "expo-constants": "~58.0.16",
+    "expo-crypto": "~58.0.9",
+    "expo-device": "~58.0.5",
+    "expo-linking": "~58.0.17",
+    "expo-notifications": "~58.1.11",
+    "expo-router": "~58.0.35",
+    "expo-secure-store": "~58.0.4",
+    "expo-splash-screen": "~58.0.15",
+    "expo-sqlite": "~58.0.18",
+    "expo-status-bar": "~58.0.6",
+    "react": "^19.3.1",
+    "react-native": "0.88.2",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.31.0",
+    "socket.io-client": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0"
+  }
+}

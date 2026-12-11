@@ -195,3 +195,66 @@ export const jobEvents = pgTable(
     uniqueIndex("job_events_client_mutation_id_idx").on(t.clientMutationId),
   ],
 );
+
+/**
+ * Push notification tokens registered by riders' devices (Expo Push / FCM).
+ * One rider may have more than one device; a token belongs to whichever rider
+ * most recently registered it (e.g. a handed-down phone).
+ */
+export const riderPushTokens = pgTable(
+  "rider_push_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    riderId: uuid("rider_id")
+      .notNull()
+      .references(() => riders.id, { onDelete: "cascade" }),
+    token: text("token").notNull().unique(),
+    platform: text("platform").notNull().default("android"),
+    createdAt: createdAt(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [index("rider_push_tokens_rider_idx").on(t.riderId)],
+);
+
+/**
+ * Tracks push delivery and one-time SMS fallback for each job assignment.
+ *
+ * When a job is assigned, a row is inserted with `smsDueAt` set to now +
+ * PUSH_ACK_FALLBACK_SECONDS (or now if the rider has no push token or push
+ * fails). If the rider's app acknowledges the push (`pushAcknowledgedAt`) or
+ * the job is accepted/declined/unassigned/closed (`cancelledAt`) before
+ * `smsDueAt`, no SMS is sent. Otherwise the fallback worker claims the row
+ * under `FOR UPDATE SKIP LOCKED`, stamps `smsSentAt`, and texts the rider once.
+ */
+export const assignmentNotifications = pgTable(
+  "assignment_notifications",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    jobId: uuid("job_id")
+      .notNull()
+      .references(() => jobs.id, { onDelete: "cascade" }),
+    riderId: uuid("rider_id")
+      .notNull()
+      .references(() => riders.id, { onDelete: "cascade" }),
+    /** Short code texted in the SMS fallback so the rider can accept via link or code. */
+    acceptCode: text("accept_code").notNull().unique(),
+    pushSentAt: timestamp("push_sent_at", { withTimezone: true }),
+    pushAcknowledgedAt: timestamp("push_acknowledged_at", {
+      withTimezone: true,
+    }),
+    smsDueAt: timestamp("sms_due_at", { withTimezone: true }).notNull(),
+    smsSentAt: timestamp("sms_sent_at", { withTimezone: true }),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("assignment_notifications_job_idx").on(t.jobId),
+    index("assignment_notifications_due_idx")
+      .on(t.smsDueAt)
+      .where(
+        sql`${t.smsSentAt} is null and ${t.pushAcknowledgedAt} is null and ${t.cancelledAt} is null`,
+      ),
+  ],
+);

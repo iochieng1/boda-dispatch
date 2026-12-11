@@ -1,0 +1,366 @@
+import { randomInt } from "node:crypto";
+
+import {
+  ACCEPT_CODE_LENGTH,
+  type Job,
+  type JobAssignedPushData,
+  type RegisterPushTokenInput,
+} from "@boda-dispatch/shared";
+import { and, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import type { FastifyInstance } from "fastify";
+
+import type { Database } from "../db/client.js";
+import {
+  assignmentNotifications,
+  jobs,
+  riderPushTokens,
+  riders,
+} from "../db/schema.js";
+import { toJob } from "../jobs/service.js";
+import type { PushMessage } from "../push/sender.js";
+
+/** Unambiguous alphabet for SMS accept codes (omits 0/O, 1/I/L). */
+const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+const generateAcceptCode = (length = ACCEPT_CODE_LENGTH): string => {
+  let code = "";
+  for (let i = 0; i < length; i++) {
+    code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  }
+  return code;
+};
+
+/** Android notification channel for high-priority job assignment alerts. */
+export const JOB_ASSIGNED_CHANNEL_ID = "job-assignments";
+
+/**
+ * Registers or reassigns a device's push token to `riderId`. Upserting on
+ * `token` means if another rider signs in on the same phone, pushes go to the
+ * current rider, never the previous one.
+ */
+export const registerPushToken = async (
+  db: Database,
+  riderId: string,
+  { token, platform }: RegisterPushTokenInput,
+) => {
+  await db
+    .insert(riderPushTokens)
+    .values({ riderId, token, platform })
+    .onConflictDoUpdate({
+      target: riderPushTokens.token,
+      set: { riderId, platform, updatedAt: sql`now()` },
+    });
+};
+
+/** Removes a device's push token for `riderId` (called on logout). */
+export const unregisterPushToken = async (
+  db: Database,
+  riderId: string,
+  token: string,
+) => {
+  await db
+    .delete(riderPushTokens)
+    .where(
+      and(
+        eq(riderPushTokens.riderId, riderId),
+        eq(riderPushTokens.token, token),
+      ),
+    );
+};
+
+/**
+ * Marks a push notification as acknowledged by the rider's phone so the
+ * delayed SMS fallback won't fire. Idempotent. Returns false if the
+ * notification doesn't exist or belongs to another rider.
+ */
+export const ackAssignmentNotification = async (
+  db: Database,
+  riderId: string,
+  notificationId: string,
+): Promise<boolean> => {
+  const [existing] = await db
+    .select({ id: assignmentNotifications.id })
+    .from(assignmentNotifications)
+    .where(
+      and(
+        eq(assignmentNotifications.id, notificationId),
+        eq(assignmentNotifications.riderId, riderId),
+      ),
+    )
+    .limit(1);
+  if (!existing) return false;
+
+  await db
+    .update(assignmentNotifications)
+    .set({
+      pushAcknowledgedAt: sql`coalesce(${assignmentNotifications.pushAcknowledgedAt}, now())`,
+    })
+    .where(eq(assignmentNotifications.id, notificationId));
+  return true;
+};
+
+/**
+ * Cancels any pending SMS fallbacks for `jobId` (called when a job is
+ * accepted, declined, unassigned, picked up, cancelled, or reassigned).
+ */
+export const cancelPendingAssignmentNotifications = async (
+  db: Database,
+  jobId: string,
+) => {
+  await db
+    .update(assignmentNotifications)
+    .set({ cancelledAt: sql`now()` })
+    .where(
+      and(
+        eq(assignmentNotifications.jobId, jobId),
+        isNull(assignmentNotifications.smsSentAt),
+        isNull(assignmentNotifications.cancelledAt),
+      ),
+    );
+};
+
+/** Formats the SMS fallback body with parcel, pickup, drop-off, and accept link/code. */
+export const formatAssignmentSms = (
+  job: Pick<Job, "id" | "parcelDescription" | "pickup" | "dropoff">,
+  acceptCode: string,
+  publicApiUrl?: string,
+): string => {
+  const link = publicApiUrl
+    ? `${publicApiUrl.replace(/\/+$/, "")}/v1/accept/${acceptCode}`
+    : `bodadispatch://jobs/${job.id}?code=${acceptCode}`;
+  return `New Boda Dispatch job: ${job.parcelDescription}. Pickup: ${job.pickup.address}. Drop-off: ${job.dropoff.address}. Accept: ${link} (code ${acceptCode})`;
+};
+
+/**
+ * Sends a push notification for a newly assigned job and schedules the SMS
+ * fallback. If the rider has no push tokens (or every push fails), the SMS
+ * fallback fires right away instead of waiting for the ack timeout.
+ */
+export const notifyJobAssigned = async (
+  app: FastifyInstance,
+  job: Job,
+): Promise<void> => {
+  const riderId = job.assignedRiderId;
+  if (!riderId || job.status !== "ASSIGNED") return;
+
+  await cancelPendingAssignmentNotifications(app.db, job.id);
+
+  const fallbackSeconds = app.config.PUSH_ACK_FALLBACK_SECONDS;
+  const acceptCode = generateAcceptCode();
+  const [notification] = await app.db
+    .insert(assignmentNotifications)
+    .values({
+      jobId: job.id,
+      riderId,
+      acceptCode,
+      smsDueAt: sql`now() + make_interval(secs => ${fallbackSeconds})`,
+    })
+    .returning();
+
+  if (!notification) return;
+
+  const tokens = await app.db
+    .select({ id: riderPushTokens.id, token: riderPushTokens.token })
+    .from(riderPushTokens)
+    .where(eq(riderPushTokens.riderId, riderId));
+
+  let pushSucceeded = false;
+
+  if (tokens.length > 0) {
+    const data: JobAssignedPushData = {
+      type: "job_assigned",
+      jobId: job.id,
+      notificationId: notification.id,
+    };
+    const messages: PushMessage[] = tokens.map((row) => ({
+      to: row.token,
+      title: "New delivery job",
+      body: `${job.parcelDescription} — ${job.pickup.address} → ${job.dropoff.address}`,
+      data,
+      channelId: JOB_ASSIGNED_CHANNEL_ID,
+      sound: "default",
+      priority: "high",
+    }));
+
+    try {
+      const results = await app.push.send(messages);
+      const invalidIds: string[] = [];
+
+      results.forEach((result, idx) => {
+        if (result.status === "ok") {
+          pushSucceeded = true;
+        } else if (result.status === "invalid_token") {
+          const row = tokens[idx];
+          if (row) invalidIds.push(row.id);
+        } else {
+          app.log.warn(
+            { jobId: job.id, riderId, error: result.message },
+            "Push send failed for rider token",
+          );
+        }
+      });
+
+      if (invalidIds.length > 0) {
+        await app.db
+          .delete(riderPushTokens)
+          .where(inArray(riderPushTokens.id, invalidIds));
+      }
+    } catch (err) {
+      app.log.error(
+        { err, jobId: job.id, riderId },
+        "Push provider threw while notifying rider",
+      );
+    }
+  }
+
+  if (pushSucceeded) {
+    await app.db
+      .update(assignmentNotifications)
+      .set({ pushSentAt: sql`now()` })
+      .where(eq(assignmentNotifications.id, notification.id));
+    return;
+  }
+
+  // No push token or every push failed: fall back to SMS immediately.
+  await app.db
+    .update(assignmentNotifications)
+    .set({ smsDueAt: sql`now()` })
+    .where(eq(assignmentNotifications.id, notification.id));
+  await processDueSmsFallbacks(app);
+};
+
+type PendingSms = {
+  notificationId: string;
+  phone: string;
+  job: Job;
+  acceptCode: string;
+};
+
+const SMS_FALLBACK_BATCH_SIZE = 20;
+
+/**
+ * Finds due, unacknowledged assignment notifications and texts each rider
+ * once. Claiming runs under `FOR UPDATE SKIP LOCKED` and stamps `smsSentAt`
+ * before the network call so multiple server instances or overlapping ticks
+ * never send a duplicate SMS.
+ */
+export const processDueSmsFallbacks = async (
+  app: FastifyInstance,
+): Promise<number> => {
+  const toSend = await app.db.transaction(async (tx): Promise<PendingSms[]> => {
+    const due = await tx
+      .select()
+      .from(assignmentNotifications)
+      .where(
+        and(
+          isNull(assignmentNotifications.smsSentAt),
+          isNull(assignmentNotifications.pushAcknowledgedAt),
+          isNull(assignmentNotifications.cancelledAt),
+          lte(assignmentNotifications.smsDueAt, sql`now()`),
+        ),
+      )
+      .orderBy(assignmentNotifications.smsDueAt)
+      .limit(SMS_FALLBACK_BATCH_SIZE)
+      .for("update", { skipLocked: true });
+
+    const ready: PendingSms[] = [];
+
+    for (const notif of due) {
+      const [jobRow] = await tx
+        .select()
+        .from(jobs)
+        .where(eq(jobs.id, notif.jobId))
+        .limit(1);
+      const [riderRow] = await tx
+        .select({ phone: riders.phone })
+        .from(riders)
+        .where(eq(riders.id, notif.riderId))
+        .limit(1);
+
+      const stillRelevant =
+        jobRow &&
+        riderRow &&
+        jobRow.status === "ASSIGNED" &&
+        jobRow.assignedRiderId === notif.riderId &&
+        jobRow.acceptedAt === null;
+
+      if (!stillRelevant) {
+        await tx
+          .update(assignmentNotifications)
+          .set({ cancelledAt: sql`now()` })
+          .where(eq(assignmentNotifications.id, notif.id));
+        continue;
+      }
+
+      await tx
+        .update(assignmentNotifications)
+        .set({ smsSentAt: sql`now()` })
+        .where(eq(assignmentNotifications.id, notif.id));
+
+      ready.push({
+        notificationId: notif.id,
+        phone: riderRow.phone,
+        job: toJob(jobRow),
+        acceptCode: notif.acceptCode,
+      });
+    }
+
+    return ready;
+  });
+
+  for (const item of toSend) {
+    const body = formatAssignmentSms(
+      item.job,
+      item.acceptCode,
+      app.config.PUBLIC_API_URL,
+    );
+    try {
+      await app.sms.send(item.phone, body);
+    } catch (err) {
+      app.log.error(
+        { err, notificationId: item.notificationId, jobId: item.job.id },
+        "Failed to send SMS fallback for job assignment",
+      );
+    }
+  }
+
+  return toSend.length;
+};
+
+export type AcceptCodeLookup = {
+  notificationId: string;
+  jobId: string;
+  riderId: string;
+  job: Job;
+};
+
+/**
+ * Looks up an assignment by its SMS accept code. Returns undefined if the code
+ * does not exist or the job is no longer assigned to that rider.
+ */
+export const lookupAssignmentByCode = async (
+  db: Database,
+  code: string,
+): Promise<AcceptCodeLookup | undefined> => {
+  const normalised = code.trim().toUpperCase();
+  const [notif] = await db
+    .select()
+    .from(assignmentNotifications)
+    .where(eq(assignmentNotifications.acceptCode, normalised))
+    .limit(1);
+  if (!notif) return undefined;
+
+  const [jobRow] = await db
+    .select()
+    .from(jobs)
+    .where(eq(jobs.id, notif.jobId))
+    .limit(1);
+  if (!jobRow || jobRow.assignedRiderId !== notif.riderId) return undefined;
+
+  return {
+    notificationId: notif.id,
+    jobId: notif.jobId,
+    riderId: notif.riderId,
+    job: toJob(jobRow),
+  };
+};

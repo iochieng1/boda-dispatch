@@ -27,7 +27,7 @@ Dispatchers create delivery jobs and assign them to boda/parcel riders across Na
 - [x] Optimistic concurrency: every edit and cancel sends the `baseVersion` it was made against; a stale one gets `409 VERSION_CONFLICT` with the current job, and the dashboard rebases non-overlapping edits automatically and asks the dispatcher about overlapping ones. Assigning a rider who is `BUSY` or already on an open job gets `409 RIDER_BUSY`
 - [x] Offline mutation queue: the dashboard stores every create, edit and cancel in an IndexedDB outbox before sending it, replays the queue in order on reconnect, and shows an offline banner with the number of changes waiting. Each change carries a `clientMutationId`, so a replay is applied once
 - [x] Riders and assignment: dispatchers add and edit riders (`/v1/riders`, a dashboard Riders page, `npm run rider:create`), assign from a picker on each new job (on-call riders first, through the outbox) and unassign before pickup. Riders sign in by phone with a one-time SMS code (`/v1/rider/auth/*`, SMS provider behind an interface: Africa's Talking, or the log in development), see their own open jobs, accept or decline them, mark them picked up and delivered, and go on or off call (`/v1/rider/*`). The board shows each job's rider, whether they accepted, who declined, and flags a job not accepted in time
-- [ ] Rider React Native app with offline support
+- [x] Rider React Native app with offline support: Expo Router app (`apps/rider`) reusing `packages/shared`, with phone + SMS OTP sign-in (SecureStore tokens + auto-refresh), on-call / off-call toggle (`AVAILABLE` / `OFFLINE`), "My Jobs" list and job detail screens (accept, decline, picked up, delivered), an `expo-sqlite` offline outbox + job cache that queues updates in airplane mode and replays them with `clientMutationId` and rebase on reconnect, Expo Push / FCM notifications (`PUT /v1/rider/me/push-token`, `POST /v1/rider/notifications/:id/ack`) that open the assigned job from a closed app, and one-time Postgres-backed SMS fallback with parcel/pickup/drop-off and an accept link/code (`/v1/accept/:code`, `/v1/rider/jobs/accept-by-code`) when a push isn't acknowledged within `PUSH_ACK_FALLBACK_SECONDS` or the rider has no push token
 - [ ] Rider location updates
 - [ ] Presence (who's online, last seen)
 - [ ] Load test (many sockets across multiple server instances)
@@ -40,8 +40,9 @@ Requires Node 24 (`nvm use`) and Docker.
 npm install
 cp apps/server/.env.example apps/server/.env
 cp apps/web/.env.example apps/web/.env.local
+cp apps/rider/.env.example apps/rider/.env
 docker compose up -d     # Postgres + Redis
-npm run build:shared     # server and web import the compiled shared package
+npm run build:shared     # server, web and rider import the compiled shared package
 npm run db:migrate
 # Create a dispatcher to log in with (prompts for the password)
 npm run dispatcher:create -w @boda-dispatch/server -- --email you@example.com --name "Your Name"
@@ -49,6 +50,7 @@ npm run dispatcher:create -w @boda-dispatch/server -- --email you@example.com --
 npm run rider:create -w @boda-dispatch/server -- --name "Otieno Ouma" --phone 0712345678
 npm run dev:server       # http://localhost:4000/health
 npm run dev:web          # http://localhost:3000
+npm run dev:rider        # Expo dev server for apps/rider
 ```
 
 ## Scripts
@@ -57,7 +59,7 @@ Run from the repo root.
 
 | Command                                                               | What it does                                                                          |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `npm run dev:server` / `npm run dev:web`                              | Start the server or dashboard with hot reload                                         |
+| `npm run dev:server` / `npm run dev:web` / `npm run dev:rider`        | Start the server, dashboard, or Expo rider app                                        |
 | `npm test`                                                            | Unit tests plus server integration tests (starts throwaway Postgres/Redis containers) |
 | `npm run lint` / `npm run typecheck`                                  | Static checks across every workspace                                                  |
 | `npm run format:check`                                                | Prettier check (`npm run format` to fix)                                              |
@@ -76,15 +78,18 @@ apps/
       server.ts         # Entry point: listen + graceful shutdown
       config.ts         # zod-validated environment variables
       realtime/         # Socket.IO server + Redis adapter
-      routes/           # HTTP routes (jobs, riders, rider app API)
+      routes/           # HTTP routes (jobs, riders, rider app API, SMS accept)
       riders/           # Rider accounts
+      push/             # Push senders (Expo Push / FCM, console)
+      notifications/    # Push registration, ack, and SMS fallback worker
       sms/              # SMS senders (Africa's Talking, console)
       db/               # Drizzle schema, client, migration runner
     drizzle/            # Generated SQL migrations (committed)
     test/               # Vitest + Testcontainers integration tests
   web/                  # Next.js (App Router) dispatcher dashboard
+  rider/                # Expo React Native rider app (expo-sqlite offline outbox + push)
 packages/
-  shared/               # zod schemas + types for socket events and jobs
+  shared/               # zod schemas + types for socket events, jobs and notifications
 ```
 
 ## Trade-offs
@@ -113,12 +118,19 @@ Decisions and the reasons for them. This section grows as features land.
 - **Resync by `updated_at`, with an overlap.** Events sent while a dispatcher was disconnected are gone, so on every (re)connect the board calls `GET /v1/jobs/changes?since=` with the newest `updated_at` it has seen, minus 10 seconds. `updated_at` is the time a transaction began, so a slow transaction can commit after a later one the client already saw; the overlap catches those and the version check drops the repeats. The first load reads the newest 500 jobs over `GET /v1/jobs`, so very old delivered or cancelled jobs are not on the board.
 - **Shared zod schemas in a workspace package.** The server, the dashboard and (later) the rider app validate the same payloads with the same code, and socket events are typed end to end.
 - **Tests run against real Postgres and Redis (Testcontainers), not mocks.** The guarantees above come from database constraints and Redis pub/sub. Mocks would test none of them.
+- **Rider offline outbox backed by `expo-sqlite`, not in-memory state.** Every rider action (accept, decline, picked up, delivered, on/off call) is written to SQLite first alongside a local job cache, shown optimistically, and replayed FIFO with its `clientMutationId` once NetInfo / foreground / socket reconnect sees the network return. Even restarting the app in airplane mode preserves pending deliveries. On `409 VERSION_CONFLICT` (e.g. a dispatcher edited the parcel note while the rider was offline), the rider outbox rebases `baseVersion` onto the server's latest job and retries with the same `clientMutationId`.
+- **Push notifications with Postgres-backed one-time SMS fallback.** Push delivery sits behind a `PushSender` interface (`PUSH_PROVIDER=expo` for Expo Push / FCM, or `console` in dev). Each assignment creates an `assignment_notifications` row with `sms_due_at = now() + PUSH_ACK_FALLBACK_SECONDS` (or `now()` when the rider has no push token or push fails). When the rider's phone receives or taps the push, it calls `POST /v1/rider/notifications/:id/ack` (and accepting/declining/unassigning cancels it too). Otherwise a polling worker claims overdue rows under `FOR UPDATE SKIP LOCKED`, stamps `sms_sent_at` before sending so multiple instances never send twice, and texts parcel, pickup, drop-off, and an accept link/code. `GET /v1/accept/:code` renders a confirmation page without mutating state so SMS link previewers never auto-accept a job; `POST /v1/accept/:code` (and `POST /v1/rider/jobs/accept-by-code`) performs the accept.
 - **Migrations run on start-up.** On a single-instance free-tier deploy, this guarantees the schema matches the code. With multiple instances it would move to a separate release step.
 
 ## Deployment
 
 - **Server:** `render.yaml` is a Render Blueprint that creates the web service (Docker, built from the root `Dockerfile`), PostgreSQL and Key Value (Redis). Connect the repo in Render → **New → Blueprint**, then set `CORS_ORIGINS` to the dashboard's URL (`JWT_SECRET` is generated for you). Create dispatchers from the service's shell with `node dist/scripts/create-dispatcher.js --email … --name …`.
 - **Dashboard:** deploy `apps/web` to Vercel (set the project root directory to `apps/web`; its `prebuild` script compiles `packages/shared` first) with `NEXT_PUBLIC_SERVER_URL` pointing at the Render service.
+- **Rider App (Android APK via EAS):** `apps/rider/eas.json` defines `preview` (installable Android `.apk`) and `production` (`app-bundle`) profiles. To build an Android APK:
+  1. In `apps/rider`, run `npx eas-cli login` and `npx eas-cli init` (set `EXPO_PUBLIC_EAS_PROJECT_ID` and `EXPO_PUBLIC_API_URL` in EAS environment variables / `.env`).
+  2. For FCM push notifications on Android, add your Firebase `google-services.json` (or upload FCM v1 service account credentials via `npx eas-cli credentials -p android`) and set `PUSH_PROVIDER=expo` on the server.
+  3. Build the APK: `cd apps/rider && npx eas-cli build --platform android --profile preview`.
+  - **Android APK:** [Download APK](https://expo.dev/artifacts/eas/zBxGzor3qtGInHB61aGAJHUTGhz7FqbVxtd1pQNzbMA.apk) ([EAS build](https://expo.dev/accounts/iochieng1/projects/boda-dispatch-rider/builds/1d952b54-f5ac-473e-84c1-5903a9448f72))
 
 ## License
 

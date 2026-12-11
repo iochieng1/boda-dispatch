@@ -2,9 +2,11 @@ node_modules/
 dist/
 coverage/
 .next/
+.expo/
 next-env.d.ts
 *.tsbuildinfo
 .env
 .env.*
 !.env.example
 *.log
+google-services.json
