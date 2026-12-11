@@ -130,7 +130,7 @@ Decisions and the reasons for them. This section grows as features land.
   1. In `apps/rider`, run `npx eas-cli login` and `npx eas-cli init` (set `EXPO_PUBLIC_EAS_PROJECT_ID` and `EXPO_PUBLIC_API_URL` in EAS environment variables / `.env`).
   2. For FCM push notifications on Android, add your Firebase `google-services.json` (or upload FCM v1 service account credentials via `npx eas-cli credentials -p android`) and set `PUSH_PROVIDER=expo` on the server.
   3. Build the APK: `cd apps/rider && npx eas-cli build --platform android --profile preview`.
-  - **Android APK:** _pending first EAS preview build — paste the EAS download link here once built_
+  - **Android APK:** [Download APK](https://expo.dev/artifacts/eas/zBxGzor3qtGInHB61aGAJHUTGhz7FqbVxtd1pQNzbMA.apk) ([EAS build](https://expo.dev/accounts/iochieng1/projects/boda-dispatch-rider/builds/1d952b54-f5ac-473e-84c1-5903a9448f72))
 
 ## License
 
