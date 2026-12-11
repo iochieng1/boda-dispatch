@@ -1,11 +1,15 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
+const DEFAULT_EAS_PROJECT_ID = "c9f6b47b-3b08-4a0c-8ff2-2b2d2b4cbd92";
+
 export default ({ config }: ConfigContext): ExpoConfig => {
-  const easProjectId = process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
+  const easProjectId =
+    process.env.EXPO_PUBLIC_EAS_PROJECT_ID || DEFAULT_EAS_PROJECT_ID;
   const googleServicesFile = process.env.GOOGLE_SERVICES_JSON;
 
   return {
     ...config,
+    owner: "iochieng1",
     name: "Boda Dispatch Rider",
     slug: "boda-dispatch-rider",
     scheme: "bodadispatch",
@@ -51,7 +55,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
     extra: {
       router: {},
-      ...(easProjectId ? { eas: { projectId: easProjectId } } : {}),
+      eas: { projectId: easProjectId },
     },
   };
 };
