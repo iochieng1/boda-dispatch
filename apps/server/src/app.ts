@@ -13,7 +13,10 @@ import { purgeExpiredRefreshTokens } from "./auth/refresh-tokens.js";
 import { createRiderCodes, type RiderCodes } from "./auth/rider-codes.js";
 import type { Config } from "./config.js";
 import { createDb, type Database } from "./db/client.js";
+import { processDueSmsFallbacks } from "./notifications/service.js";
+import { createPushSender, type PushSender } from "./push/sender.js";
 import { attachSocketServer, type SocketServer } from "./realtime/socket.js";
+import acceptRoutes from "./routes/accept.js";
 import authRoutes from "./routes/auth.js";
 import healthRoutes from "./routes/health.js";
 import jobRoutes from "./routes/jobs.js";
@@ -34,8 +37,13 @@ declare module "fastify" {
     riderCodeLimiter: LoginLimiter;
     /** Rider sign-in attempts, per IP and per phone. */
     riderLoginLimiter: LoginLimiter;
+    /** Public SMS accept link attempts, per IP and per code. */
+    smsAcceptLimiter: LoginLimiter;
     riderCodes: RiderCodes;
     sms: SmsSender;
+    push: PushSender;
+    /** Runs a post-reply background task and drains it before shutdown. */
+    runBackground: (task: Promise<unknown>, errorMessage: string) => void;
   }
 }
 
@@ -47,6 +55,8 @@ export type BuildAppOptions = {
   rateLimitPrefix?: string;
   /** Replaces the configured SMS provider (tests capture messages). */
   sms?: SmsSender;
+  /** Replaces the configured push provider (tests capture pushes). */
+  push?: PushSender;
   /**
    * Socket.IO adapter channel in Redis. Instances on the same channel relay
    * events to each other (production: all of them); tests keep apart.
@@ -59,6 +69,7 @@ export const buildApp = async (
   {
     rateLimitPrefix = "ratelimit:login",
     sms,
+    push,
     socketChannel,
   }: BuildAppOptions = {},
 ) => {
@@ -134,6 +145,17 @@ export const buildApp = async (
     }),
   );
   app.decorate(
+    "smsAcceptLimiter",
+    createLoginLimiter({
+      redis,
+      log: app.log,
+      prefix: `${rateLimitPrefix}:sms-accept`,
+      maxPerIp: config.RIDER_MAX_REQUESTS_PER_IP,
+      maxPerEmail: config.LOGIN_MAX_ATTEMPTS_PER_EMAIL,
+      windowSeconds: config.LOGIN_RATE_WINDOW_SECONDS,
+    }),
+  );
+  app.decorate(
     "riderCodes",
     createRiderCodes({
       redis,
@@ -144,6 +166,23 @@ export const buildApp = async (
     }),
   );
   app.decorate("sms", sms ?? createSmsSender(config, app.log));
+  app.decorate("push", push ?? createPushSender(config, app.log));
+
+  const backgroundTasks = new Set<Promise<unknown>>();
+  let closing = false;
+  app.decorate(
+    "runBackground",
+    (task: Promise<unknown>, errorMessage: string) => {
+      const tracked = task
+        .catch((err: unknown) => {
+          if (!closing) app.log.error({ err }, errorMessage);
+        })
+        .finally(() => {
+          backgroundTasks.delete(tracked);
+        });
+      backgroundTasks.add(tracked);
+    },
+  );
   if (
     !sms &&
     config.SMS_PROVIDER === "console" &&
@@ -151,6 +190,15 @@ export const buildApp = async (
   ) {
     app.log.warn(
       "SMS_PROVIDER=console: rider sign-in codes are only logged, so riders can't sign in",
+    );
+  }
+  if (
+    !push &&
+    config.PUSH_PROVIDER === "console" &&
+    config.NODE_ENV === "production"
+  ) {
+    app.log.warn(
+      "PUSH_PROVIDER=console: job assignment pushes are only logged",
     );
   }
 
@@ -178,8 +226,25 @@ export const buildApp = async (
   }, REFRESH_TOKEN_PURGE_INTERVAL_MS);
   purgeTimer.unref();
 
+  // Poll for unacknowledged job-assignment pushes whose SMS fallback is due.
+  let fallbackRunning = false;
+  const fallbackTimer = setInterval(() => {
+    if (fallbackRunning || closing) return;
+    fallbackRunning = true;
+    app.runBackground(
+      processDueSmsFallbacks(app).finally(() => {
+        fallbackRunning = false;
+      }),
+      "Failed to process SMS fallbacks",
+    );
+  }, config.SMS_FALLBACK_POLL_INTERVAL_MS);
+  fallbackTimer.unref();
+
   app.addHook("onClose", async () => {
+    closing = true;
     clearInterval(purgeTimer);
+    clearInterval(fallbackTimer);
+    await Promise.allSettled([...backgroundTasks]);
     await Promise.allSettled([sql.end(), redis.quit()]);
   });
 
@@ -190,6 +255,7 @@ export const buildApp = async (
   await app.register(jobRoutes, { prefix: "/v1/jobs" });
   await app.register(riderAdminRoutes, { prefix: "/v1/riders" });
   await app.register(riderRoutes, { prefix: "/v1/rider" });
+  await app.register(acceptRoutes, { prefix: "/v1/accept" });
 
   return app;
 };

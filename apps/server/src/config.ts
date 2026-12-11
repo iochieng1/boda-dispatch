@@ -65,6 +65,24 @@ const envSchema = z
     // carrier puts many phones behind one public address (CGNAT), and the
     // per-phone limits already stop guessing.
     RIDER_MAX_REQUESTS_PER_IP: z.coerce.number().int().positive().default(300),
+    // Who sends push notifications when a job is assigned. "console" only logs
+    // them (development); "expo" posts to the Expo Push Service (FCM / APNs).
+    PUSH_PROVIDER: z.enum(["console", "expo"]).default("console"),
+    // Optional Expo access token for Enhanced Push Security.
+    EXPO_ACCESS_TOKEN: z.string().min(1).optional(),
+    // Seconds to wait for a rider's phone to acknowledge a job push before
+    // falling back to SMS.
+    PUSH_ACK_FALLBACK_SECONDS: z.coerce.number().int().min(1).default(60),
+    // How often the server checks for overdue unacknowledged pushes to text.
+    SMS_FALLBACK_POLL_INTERVAL_MS: z.coerce
+      .number()
+      .int()
+      .min(50)
+      .default(5000),
+    // Public base URL of this API server (e.g. https://api.example.com). When
+    // set, fallback SMSes include an HTTPS link to accept the job; otherwise
+    // they include a bodadispatch:// deep link.
+    PUBLIC_API_URL: z.url().optional(),
   })
   .superRefine((env, ctx) => {
     if (env.SMS_PROVIDER === "africastalking") {
