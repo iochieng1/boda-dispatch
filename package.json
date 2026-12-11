@@ -18,6 +18,7 @@
     "dev:web": "npm run dev -w @boda-dispatch/web",
     "dev:rider": "npm run start -w @boda-dispatch/rider",
     "build:shared": "npm run build -w @boda-dispatch/shared",
+    "eas-build-post-install": "npm run build -w @boda-dispatch/shared",
     "build": "npm run build --workspaces",
     "typecheck": "npm run build:shared && npm run typecheck --workspaces",
     "lint": "eslint .",
