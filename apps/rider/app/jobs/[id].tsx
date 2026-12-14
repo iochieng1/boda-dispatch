@@ -1,3 +1,4 @@
+import type { Job } from "@boda-dispatch/shared";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useState } from "react";
 import {
@@ -47,7 +48,11 @@ export default function JobDetailScreen() {
   } = useRider();
 
   const [loadingRemote, setLoadingRemote] = useState(false);
-  const [notFound, setNotFound] = useState(false);
+  // Set when the job isn't (or is no longer) an open job of this rider: the
+  // server's status when it still returned the job (e.g. DELIVERED), else null.
+  const [closed, setClosed] = useState<{ status: Job["status"] | null } | null>(
+    null,
+  );
 
   const job = jobs.find((j) => j.id === id);
 
@@ -59,7 +64,12 @@ export default function JobDetailScreen() {
     void fetchJobById(id).then((fetched) => {
       if (!active) return;
       setLoadingRemote(false);
-      if (!fetched) setNotFound(true);
+      // My Jobs only holds open jobs, so a job the server still returns but
+      // that isn't open (delivered, cancelled, reassigned) is closed here.
+      const open =
+        fetched &&
+        (fetched.status === "ASSIGNED" || fetched.status === "PICKED_UP");
+      if (!open) setClosed({ status: fetched?.status ?? null });
     });
     return () => {
       active = false;
@@ -74,7 +84,18 @@ export default function JobDetailScreen() {
             <ActivityIndicator size="large" color="#16a34a" />
             <Text style={styles.muted}>Loading job…</Text>
           </>
-        ) : notFound ? (
+        ) : closed?.status === "DELIVERED" ? (
+          <>
+            <Text style={styles.notFoundTitle}>Job delivered</Text>
+            <Text style={styles.muted}>This job is complete.</Text>
+            <Pressable
+              style={styles.backBtn}
+              onPress={() => router.replace("/jobs")}
+            >
+              <Text style={styles.backBtnText}>Back to My Jobs</Text>
+            </Pressable>
+          </>
+        ) : closed ? (
           <>
             <Text style={styles.notFoundTitle}>Job unavailable</Text>
             <Text style={styles.muted}>
