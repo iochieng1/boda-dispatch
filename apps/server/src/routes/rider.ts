@@ -1,16 +1,21 @@
 import {
+  acceptByCodeInputSchema,
   acceptJobInputSchema,
   declineJobInputSchema,
   refreshInputSchema,
+  registerPushTokenInputSchema,
   requestRiderCodeInputSchema,
   type Rider,
   riderJobUpdateInputSchema,
   type RiderJobList,
   riderLoginInputSchema,
+  riderLogoutInputSchema,
   riderSetStatusInputSchema,
   type RiderTokenPair,
+  unregisterPushTokenInputSchema,
 } from "@boda-dispatch/shared";
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
+import { z } from "zod";
 
 import { ACCESS_TOKEN_TTL_SECONDS } from "../auth/authenticate.js";
 import {
@@ -27,6 +32,13 @@ import {
   listRiderJobs,
   riderActor,
 } from "../jobs/service.js";
+import {
+  ackAssignmentNotification,
+  lookupAssignmentByCode,
+  registerPushToken,
+  unregisterPushToken,
+  unregisterPushTokenByRefreshToken,
+} from "../notifications/service.js";
 import { publishRider } from "../realtime/publish.js";
 import {
   findRider,
@@ -130,8 +142,15 @@ const riderAuthRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.post("/logout", async (request, reply) => {
-    const body = parseInput(refreshInputSchema, request.body, reply);
+    const body = parseInput(riderLogoutInputSchema, request.body, reply);
     if (!body) return reply;
+    if (body.push_token) {
+      await unregisterPushTokenByRefreshToken(
+        app.db,
+        body.refresh_token,
+        body.push_token,
+      );
+    }
     await revokeRefreshTokenFamily(app.db, body.refresh_token, "rider");
     return reply.code(204).send();
   });
@@ -161,6 +180,67 @@ const riderAppRoutes: FastifyPluginAsync = async (app) => {
     if (result.kind !== "ok") return unauthorized(reply, "Rider not found");
     if (result.changed) publishRider(app, result.rider);
     return result.rider;
+  });
+
+  app.put("/me/push-token", async (request, reply) => {
+    const body = parseInput(registerPushTokenInputSchema, request.body, reply);
+    if (!body) return reply;
+    await registerPushToken(app.db, request.rider.id, body);
+    return reply.code(204).send();
+  });
+
+  app.delete("/me/push-token", async (request, reply) => {
+    const body = parseInput(
+      unregisterPushTokenInputSchema,
+      request.body,
+      reply,
+    );
+    if (!body) return reply;
+    await unregisterPushToken(app.db, request.rider.id, body.token);
+    return reply.code(204).send();
+  });
+
+  app.post("/notifications/:id/ack", async (request, reply) => {
+    const params = parseInput(
+      z.object({ id: z.uuid() }),
+      request.params,
+      reply,
+      "notification id",
+    );
+    if (!params) return reply;
+    const found = await ackAssignmentNotification(
+      app.db,
+      request.rider.id,
+      params.id,
+    );
+    if (!found) {
+      return reply.code(404).send({
+        statusCode: 404,
+        error: "Not Found",
+        message: "Notification not found",
+      });
+    }
+    return { ok: true as const };
+  });
+
+  app.post("/jobs/accept-by-code", async (request, reply) => {
+    const body = parseInput(acceptByCodeInputSchema, request.body, reply);
+    if (!body) return reply;
+    const match = await lookupAssignmentByCode(app.db, body.code);
+    if (!match || match.riderId !== request.rider.id) {
+      return reply.code(404).send({
+        statusCode: 404,
+        error: "Not Found",
+        message: "Accept code not found or expired",
+      });
+    }
+    return sendChangeResult(
+      app,
+      reply,
+      await acceptJob(app.db, request.rider.id, match.jobId, {
+        clientMutationId: body.clientMutationId,
+      }),
+    );
   });
 
   app.get("/jobs", async (request): Promise<RiderJobList> => ({

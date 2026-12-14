@@ -7,7 +7,7 @@ import type {
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 
 import type { Database } from "../db/client.js";
-import { refreshTokens, riders } from "../db/schema.js";
+import { refreshTokens, riderPushTokens, riders } from "../db/schema.js";
 
 export type RiderRow = typeof riders.$inferSelect;
 
@@ -106,7 +106,8 @@ export const updateRider = async (
         .where(eq(riders.id, id))
         .returning();
       // A new number usually means a lost or stolen phone: sign the rider
-      // out everywhere. Access tokens left expire within 15 minutes.
+      // out everywhere and drop old push tokens. Access tokens left expire
+      // within 15 minutes.
       if (set.phone !== undefined && set.phone !== current.phone) {
         await tx
           .update(refreshTokens)
@@ -114,6 +115,7 @@ export const updateRider = async (
           .where(
             and(eq(refreshTokens.riderId, id), isNull(refreshTokens.revokedAt)),
           );
+        await tx.delete(riderPushTokens).where(eq(riderPushTokens.riderId, id));
       }
       return { kind: "ok", rider: toRider(row!), changed };
     });

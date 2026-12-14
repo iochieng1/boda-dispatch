@@ -7,6 +7,11 @@ import { buildApp, type BuildAppOptions } from "../src/app.js";
 import { hashPassword } from "../src/auth/password.js";
 import { type Config, loadConfig } from "../src/config.js";
 import { dispatchers, riders } from "../src/db/schema.js";
+import type {
+  PushMessage,
+  PushSender,
+  PushSendResult,
+} from "../src/push/sender.js";
 import type { SmsSender } from "../src/sms/sender.js";
 
 export const testConfig = (overrides: Partial<Config> = {}): Config => ({
@@ -63,6 +68,34 @@ export class FakeSms implements SmsSender {
   }
 }
 
+/** Records push notifications instead of sending them. */
+export class FakePush implements PushSender {
+  sent: PushMessage[] = [];
+  nextResults: PushSendResult[] | null = null;
+
+  async send(messages: PushMessage[]): Promise<PushSendResult[]> {
+    this.sent.push(...messages);
+    if (this.nextResults) {
+      const results = this.nextResults;
+      this.nextResults = null;
+      return results;
+    }
+    return messages.map(() => ({ status: "ok" }));
+  }
+
+  /** Waits until at least `count` pushes have been sent (post-reply async). */
+  async waitForCount(count: number, timeoutMs = 3_000): Promise<PushMessage[]> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.sent.length >= count) return this.sent;
+      if (Date.now() > deadline) {
+        throw new Error(`Expected ${count} push(es), got ${this.sent.length}`);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+}
+
 // Test files share one Redis, so each app gets its own rate-limit keys and
 // its own Socket.IO channel: a cross-instance request (fetchSockets) must not
 // wait on apps from other files that are starting or closing. Tests of two
@@ -75,6 +108,7 @@ export const buildTestApp = (
     rateLimitPrefix: `ratelimit:test:${randomUUID()}`,
     socketChannel: `socket.io-test-${randomUUID()}`,
     sms: new FakeSms(),
+    push: new FakePush(),
     ...options,
   });
 

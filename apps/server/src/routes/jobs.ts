@@ -25,6 +25,10 @@ import {
   listJobEvents,
   listJobs,
 } from "../jobs/service.js";
+import {
+  cancelPendingAssignmentNotifications,
+  notifyJobAssigned,
+} from "../notifications/service.js";
 import { publishJob } from "../realtime/publish.js";
 import { parseInput } from "./validate.js";
 
@@ -60,6 +64,24 @@ export const sendChangeResult = (
       if (result.replayed) reply.header(IDEMPOTENT_REPLAYED_HEADER, "true");
       if (result.changed) {
         publishJob(app, "job:updated", result.job, result.previousRiderId);
+        const newlyAssigned =
+          result.job.status === "ASSIGNED" &&
+          result.job.assignedRiderId !== null &&
+          result.job.assignedRiderId !== result.previousRiderId;
+        if (newlyAssigned) {
+          app.runBackground(
+            notifyJobAssigned(app, result.job),
+            "Failed to send assignment push/SMS notification",
+          );
+        } else if (
+          result.job.acceptedAt !== null ||
+          result.job.status !== "ASSIGNED"
+        ) {
+          app.runBackground(
+            cancelPendingAssignmentNotifications(app.db, result.job.id),
+            "Failed to cancel pending assignment notifications",
+          );
+        }
       }
       return result.job;
     case "mutation_id_reused":
