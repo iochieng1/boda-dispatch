@@ -17,6 +17,7 @@ import { processDueSmsFallbacks } from "./notifications/service.js";
 import { createPushSender, type PushSender } from "./push/sender.js";
 import { attachSocketServer, type SocketServer } from "./realtime/socket.js";
 import acceptRoutes from "./routes/accept.js";
+import notificationRoutes from "./routes/notifications.js";
 import authRoutes from "./routes/auth.js";
 import healthRoutes from "./routes/health.js";
 import jobRoutes from "./routes/jobs.js";
@@ -256,6 +257,7 @@ export const buildApp = async (
   await app.register(riderAdminRoutes, { prefix: "/v1/riders" });
   await app.register(riderRoutes, { prefix: "/v1/rider" });
   await app.register(acceptRoutes, { prefix: "/v1/accept" });
+  await app.register(notificationRoutes, { prefix: "/v1/notifications" });
 
   return app;
 };

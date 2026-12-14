@@ -212,6 +212,40 @@ describe("job assignment push notifications and SMS fallback", () => {
     expect(smsToRider).toHaveLength(0);
   });
 
+  it("accepts a push receipt without an access token and skips SMS", async () => {
+    const rider = await signInRider();
+    await app.inject({
+      method: "PUT",
+      url: "/v1/rider/me/push-token",
+      payload: { token: `ExponentPushToken[bg-${rider.rider.id}]` },
+      headers: rider.auth,
+    });
+
+    const pushesBefore = push.sent.length;
+    const smsBefore = sms.sent.length;
+    await assignNewJob(rider.rider.id);
+    await push.waitForCount(pushesBefore + 1);
+    const data = jobAssignedPushDataSchema.parse(push.sent[pushesBefore]!.data);
+
+    const unknown = await app.inject({
+      method: "POST",
+      url: `/v1/notifications/${randomUUID()}/ack`,
+    });
+    expect(unknown.statusCode).toBe(404);
+
+    const ack = await app.inject({
+      method: "POST",
+      url: `/v1/notifications/${data.notificationId}/ack`,
+    });
+    expect(ack.statusCode).toBe(200);
+
+    await new Promise((r) => setTimeout(r, 1_250));
+    await processDueSmsFallbacks(app);
+    expect(
+      sms.sent.slice(smsBefore).filter((m) => m.to === rider.rider.phone),
+    ).toHaveLength(0);
+  });
+
   it("sends one SMS fallback after the configured delay when a push is unacknowledged", async () => {
     const rider = await signInRider();
     const token = `ExponentPushToken[noack-${rider.rider.id}]`;

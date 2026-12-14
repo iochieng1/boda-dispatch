@@ -99,10 +99,14 @@ export const unregisterPushTokenByRefreshToken = async (
  * Marks a push notification as acknowledged by the rider's phone so the
  * delayed SMS fallback won't fire. Idempotent. Returns false if the
  * notification doesn't exist or belongs to another rider.
+ *
+ * `riderId` is null for the unauthenticated receipt the app sends from its
+ * background task: the random notification id, delivered only in the push,
+ * is the proof, and an ack can do no more than suppress one SMS.
  */
 export const ackAssignmentNotification = async (
   db: Database,
-  riderId: string,
+  riderId: string | null,
   notificationId: string,
 ): Promise<boolean> => {
   const [existing] = await db
@@ -111,7 +115,9 @@ export const ackAssignmentNotification = async (
     .where(
       and(
         eq(assignmentNotifications.id, notificationId),
-        eq(assignmentNotifications.riderId, riderId),
+        riderId === null
+          ? undefined
+          : eq(assignmentNotifications.riderId, riderId),
       ),
     )
     .limit(1);
