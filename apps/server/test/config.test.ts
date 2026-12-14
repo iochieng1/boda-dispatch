@@ -29,6 +29,7 @@ describe("loadConfig", () => {
       RIDER_MAX_REQUESTS_PER_IP: 300,
       PUSH_PROVIDER: "console",
       PUSH_ACK_FALLBACK_SECONDS: 60,
+      SMS_FALLBACK_RETRY_SECONDS: 30,
       SMS_FALLBACK_POLL_INTERVAL_MS: 5000,
     });
   });
