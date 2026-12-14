@@ -118,6 +118,7 @@ export const RiderProvider = ({ children }: { children: ReactNode }) => {
 
   const sessionRef = useRef<StoredSession | null>(null);
   const flushingRef = useRef(false);
+  const flushAgainRef = useRef(false);
 
   const updateSession = useCallback(async (next: StoredSession) => {
     sessionRef.current = next;
@@ -193,29 +194,37 @@ export const RiderProvider = ({ children }: { children: ReactNode }) => {
   }, [api, applySyncedRider]);
 
   const flushOutbox = useCallback(async () => {
-    const riderId = sessionRef.current?.rider.id;
-    if (!riderId || flushingRef.current) return;
+    if (!sessionRef.current) return;
+    if (flushingRef.current) {
+      // A flush is running with its own snapshot of the queue: ask it to go
+      // round again so mutations queued meanwhile aren't left waiting.
+      flushAgainRef.current = true;
+      return;
+    }
 
     flushingRef.current = true;
     setIsSyncing(true);
     try {
-      const outcome = await flushRiderOutbox({
-        riderId,
-        store: sqliteOutboxStore,
-        transport: api,
-        onJobSynced: applySyncedJob,
-        onRiderSynced: applySyncedRider,
-      });
-      await reloadOutbox(riderId);
-      if (
-        outcome.applied > 0 &&
-        !outcome.stoppedOffline &&
-        !outcome.signedOut
-      ) {
-        await refreshJobs();
-      }
+      let refresh = false;
+      do {
+        flushAgainRef.current = false;
+        const riderId = sessionRef.current?.rider.id;
+        if (!riderId) break;
+        const outcome = await flushRiderOutbox({
+          riderId,
+          store: sqliteOutboxStore,
+          transport: api,
+          onJobSynced: applySyncedJob,
+          onRiderSynced: applySyncedRider,
+        });
+        await reloadOutbox(riderId);
+        if (outcome.stoppedOffline || outcome.signedOut) break;
+        if (outcome.applied > 0) refresh = true;
+      } while (flushAgainRef.current);
+      if (refresh) await refreshJobs();
     } finally {
       flushingRef.current = false;
+      flushAgainRef.current = false;
       setIsSyncing(false);
     }
   }, [api, applySyncedJob, applySyncedRider, reloadOutbox, refreshJobs]);
