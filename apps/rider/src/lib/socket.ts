@@ -10,6 +10,9 @@ export type RiderSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 export type SocketConnectionState =
   "connected" | "reconnecting" | "disconnected";
 
+const RETRY_MIN_MS = 2_000;
+const RETRY_MAX_MS = 30_000;
+
 /**
  * Opens an authenticated Socket.IO connection for the signed-in rider's room
  * (`rider:<id>`). Refreshes the token in place (`auth:refresh`) before it
@@ -27,6 +30,15 @@ export const connectRiderSocket = (options: {
   let closed = false;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let socket: RiderSocket | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = RETRY_MIN_MS;
+
+  const clearRetryTimer = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
 
   const clearRefreshTimer = () => {
     if (refreshTimer) {
@@ -59,72 +71,76 @@ export const connectRiderSocket = (options: {
     }, delayMs);
   };
 
-  void options
-    .getToken()
-    .then((initialToken) => {
-      if (closed) return;
+  // Called before every handshake (first connect and each reconnect), so a
+  // reconnect after a long time in the background never sends a stale token.
+  const auth = (cb: (data: object) => void) => {
+    options
+      .getToken()
+      .then((token) => cb({ token }))
+      .catch(() => cb({}));
+  };
 
-      socket = io(options.baseUrl, {
-        auth: { token: initialToken },
-        reconnection: true,
-        reconnectionDelay: 1_500,
-        reconnectionDelayMax: 15_000,
-        transports: ["websocket", "polling"],
-      });
-
-      socket.on("connect", () => {
-        options.onConnectionChange("connected");
-        scheduleRefresh();
-        options.onReconnect();
-      });
-
-      socket.on("disconnect", () => {
-        clearRefreshTimer();
-        options.onConnectionChange("disconnected");
-      });
-
-      socket.io.on("reconnect_attempt", () => {
-        options.onConnectionChange("reconnecting");
-        void options
-          .getToken()
-          .then((fresh) => {
-            if (socket) socket.auth = { token: fresh };
-          })
-          .catch(() => {});
-      });
-
-      socket.on("connect_error", () => {
-        options.onConnectionChange("reconnecting");
-      });
-
-      socket.on("auth:expired", () => {
-        void options
-          .getToken()
-          .then((fresh) => {
-            if (socket && !closed) {
-              socket.auth = { token: fresh };
-              socket.connect();
-            }
-          })
-          .catch(() => {});
-      });
-
-      socket.on("job:assigned", ({ job }) => {
-        options.onJobAssigned(job);
-      });
-
-      socket.on("job:updated", ({ job }) => {
-        options.onJobUpdated(job);
-      });
-    })
-    .catch(() => {
-      options.onConnectionChange("disconnected");
+  const connectSocket = (): RiderSocket => {
+    const s: RiderSocket = io(options.baseUrl, {
+      auth,
+      reconnection: true,
+      reconnectionDelay: 1_500,
+      reconnectionDelayMax: 15_000,
+      transports: ["websocket", "polling"],
     });
+
+    s.on("connect", () => {
+      clearRetryTimer();
+      retryDelayMs = RETRY_MIN_MS;
+      options.onConnectionChange("connected");
+      scheduleRefresh();
+      options.onReconnect();
+    });
+
+    s.on("disconnect", (reason) => {
+      clearRefreshTimer();
+      options.onConnectionChange("disconnected");
+      // The server drops the socket when its token runs out (`auth:expired`);
+      // socket.io won't reconnect on its own after a server-side disconnect.
+      if (reason === "io server disconnect" && !closed) s.connect();
+    });
+
+    s.io.on("reconnect_attempt", () => {
+      options.onConnectionChange("reconnecting");
+    });
+
+    s.on("connect_error", () => {
+      options.onConnectionChange("reconnecting");
+      // socket.io-client gives up for good when the server's auth middleware
+      // rejects the handshake (s.active is false); keep trying ourselves, with
+      // a fresh token each time, until the rider signs out.
+      if (!s.active && !closed && !retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (!closed) s.connect();
+        }, retryDelayMs);
+        retryDelayMs = Math.min(retryDelayMs * 2, RETRY_MAX_MS);
+      }
+    });
+
+    s.on("job:assigned", ({ job }) => {
+      options.onJobAssigned(job);
+    });
+
+    s.on("job:updated", ({ job }) => {
+      options.onJobUpdated(job);
+    });
+
+    return s;
+  };
+
+  socket = connectSocket();
 
   return {
     disconnect() {
       closed = true;
       clearRefreshTimer();
+      clearRetryTimer();
       socket?.disconnect();
       socket = null;
     },
