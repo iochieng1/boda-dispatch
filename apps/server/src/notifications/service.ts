@@ -30,6 +30,8 @@ const generateAcceptCode = (length = ACCEPT_CODE_LENGTH): string => {
   return code;
 };
 
+const ACCEPT_CODE_INSERT_ATTEMPTS = 5;
+
 /** Android notification channel for high-priority job assignment alerts. */
 export const JOB_ASSIGNED_CHANNEL_ID = "job-assignments";
 
@@ -139,6 +141,7 @@ export const formatAssignmentSms = (
 export const notifyJobAssigned = async (
   app: FastifyInstance,
   job: Job,
+  generateCode: () => string = generateAcceptCode,
 ): Promise<void> => {
   const riderId = job.assignedRiderId;
   if (!riderId || job.status !== "ASSIGNED") return;
@@ -146,18 +149,28 @@ export const notifyJobAssigned = async (
   await cancelPendingAssignmentNotifications(app.db, job.id);
 
   const fallbackSeconds = app.config.PUSH_ACK_FALLBACK_SECONDS;
-  const acceptCode = generateAcceptCode();
-  const [notification] = await app.db
-    .insert(assignmentNotifications)
-    .values({
-      jobId: job.id,
-      riderId,
-      acceptCode,
-      smsDueAt: sql`now() + make_interval(secs => ${fallbackSeconds})`,
-    })
-    .returning();
+  let notification: typeof assignmentNotifications.$inferSelect | undefined;
+  // Codes are random, so retry with a fresh one on the rare unique collision.
+  for (
+    let attempt = 0;
+    attempt < ACCEPT_CODE_INSERT_ATTEMPTS && !notification;
+    attempt++
+  ) {
+    [notification] = await app.db
+      .insert(assignmentNotifications)
+      .values({
+        jobId: job.id,
+        riderId,
+        acceptCode: generateCode(),
+        smsDueAt: sql`now() + make_interval(secs => ${fallbackSeconds})`,
+      })
+      .onConflictDoNothing({ target: assignmentNotifications.acceptCode })
+      .returning();
+  }
 
-  if (!notification) return;
+  if (!notification) {
+    throw new Error("Could not generate a unique SMS accept code");
+  }
 
   const tokens = await app.db
     .select({ id: riderPushTokens.id, token: riderPushTokens.token })

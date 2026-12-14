@@ -3,12 +3,17 @@ import {
   jobAssignedPushDataSchema,
   type Rider,
 } from "@boda-dispatch/shared";
+import { randomUUID } from "node:crypto";
+
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { buildApp } from "../src/app.js";
-import { riderPushTokens } from "../src/db/schema.js";
-import { processDueSmsFallbacks } from "../src/notifications/service.js";
+import { assignmentNotifications, riderPushTokens } from "../src/db/schema.js";
+import {
+  notifyJobAssigned,
+  processDueSmsFallbacks,
+} from "../src/notifications/service.js";
 import { expoPushSender } from "../src/push/sender.js";
 import {
   buildTestApp,
@@ -311,6 +316,35 @@ describe("job assignment push notifications and SMS fallback", () => {
     expect(
       sms.sent.slice(smsBefore).filter((m) => m.to === rider.rider.phone),
     ).toHaveLength(1);
+  });
+
+  it("retries with a fresh accept code when the generated one already exists", async () => {
+    const first = await signInRider();
+    const second = await signInRider();
+    let smsBefore = sms.sent.length;
+    await assignNewJob(first.rider.id);
+    const takenCode = /\(code ([A-Z0-9]{6,16})\)/.exec(
+      (await waitForSmsTo(sms, first.rider.phone, smsBefore)).message,
+    )![1]!;
+
+    const job = await assignNewJob(second.rider.id);
+    await waitForSmsTo(sms, second.rider.phone, smsBefore);
+
+    const freshCode = randomUUID()
+      .replaceAll("-", "")
+      .slice(0, 10)
+      .toUpperCase();
+    const codes = [takenCode, freshCode];
+    smsBefore = sms.sent.length;
+    await notifyJobAssigned(app, job, () => codes.shift()!);
+
+    const resent = await waitForSmsTo(sms, second.rider.phone, smsBefore);
+    expect(resent.message).toContain(`(code ${freshCode})`);
+    const rows = await app.db
+      .select()
+      .from(assignmentNotifications)
+      .where(eq(assignmentNotifications.acceptCode, freshCode));
+    expect(rows).toHaveLength(1);
   });
 
   it("lets a signed-in rider accept a job using the SMS code endpoint", async () => {
