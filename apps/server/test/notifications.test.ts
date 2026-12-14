@@ -347,6 +347,40 @@ describe("job assignment push notifications and SMS fallback", () => {
     expect(rows).toHaveLength(1);
   });
 
+  it("retires an accept code once the job is reassigned", async () => {
+    const rider = await signInRider();
+    let smsBefore = sms.sent.length;
+    const job = await assignNewJob(rider.rider.id);
+    const oldCode = /\(code ([A-Z0-9]{6,16})\)/.exec(
+      (await waitForSmsTo(sms, rider.rider.phone, smsBefore)).message,
+    )![1]!;
+
+    // A new assignment notification for the same job and rider.
+    smsBefore = sms.sent.length;
+    await notifyJobAssigned(app, job);
+    const newCode = /\(code ([A-Z0-9]{6,16})\)/.exec(
+      (await waitForSmsTo(sms, rider.rider.phone, smsBefore)).message,
+    )![1]!;
+    expect(newCode).not.toBe(oldCode);
+
+    const view = await app.inject({
+      method: "GET",
+      url: `/v1/accept/${oldCode}`,
+    });
+    expect(view.statusCode).toBe(404);
+    const accept = await app.inject({
+      method: "POST",
+      url: `/v1/accept/${oldCode}`,
+    });
+    expect(accept.statusCode).toBe(404);
+
+    const current = await app.inject({
+      method: "GET",
+      url: `/v1/accept/${newCode}`,
+    });
+    expect(current.statusCode).toBe(200);
+  });
+
   it("lets a signed-in rider accept a job using the SMS code endpoint", async () => {
     const rider = await signInRider();
     const otherRider = await signInRider();

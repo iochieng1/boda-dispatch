@@ -74,6 +74,21 @@ const acceptRoutes: FastifyPluginAsync = async (app) => {
     );
     if (!params) return reply;
 
+    // Throttle lookups too: the page shows parcel and address details, so
+    // codes must not be guessable by brute force. Views have their own
+    // per-code budget so link previews don't use up the accept attempts.
+    const limit = await app.smsAcceptLimiter(request.ip, `view:${params.code}`);
+    if (!limit.allowed) {
+      return reply
+        .code(429)
+        .header("retry-after", String(limit.retryAfterSeconds))
+        .send({
+          statusCode: 429,
+          error: "Too Many Requests",
+          message: "Too many attempts. Try again later.",
+        });
+    }
+
     const match = await lookupAssignmentByCode(app.db, params.code);
     if (!match) {
       if (wantsHtml(request.headers.accept)) {

@@ -6,7 +6,7 @@ import {
   type JobAssignedPushData,
   type RegisterPushTokenInput,
 } from "@boda-dispatch/shared";
-import { and, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 
 import type { Database } from "../db/client.js";
@@ -357,9 +357,14 @@ export type AcceptCodeLookup = {
   job: Job;
 };
 
+/** SMS accept codes stop working this long after they were issued. */
+export const ACCEPT_CODE_MAX_AGE_HOURS = 24;
+
 /**
  * Looks up an assignment by its SMS accept code. Returns undefined if the code
- * does not exist or the job is no longer assigned to that rider.
+ * does not exist, is older than ACCEPT_CODE_MAX_AGE_HOURS, has been superseded
+ * by a newer assignment notification for the same job, or the job is no
+ * longer assigned to that rider.
  */
 export const lookupAssignmentByCode = async (
   db: Database,
@@ -369,9 +374,30 @@ export const lookupAssignmentByCode = async (
   const [notif] = await db
     .select()
     .from(assignmentNotifications)
-    .where(eq(assignmentNotifications.acceptCode, normalised))
+    .where(
+      and(
+        eq(assignmentNotifications.acceptCode, normalised),
+        gt(
+          assignmentNotifications.createdAt,
+          sql`now() - make_interval(hours => ${ACCEPT_CODE_MAX_AGE_HOURS})`,
+        ),
+      ),
+    )
     .limit(1);
   if (!notif) return undefined;
+
+  // Only the newest notification's code is valid: reassigning a job (even to
+  // the same rider) retires every code texted for earlier assignments.
+  const [latest] = await db
+    .select({ id: assignmentNotifications.id })
+    .from(assignmentNotifications)
+    .where(eq(assignmentNotifications.jobId, notif.jobId))
+    .orderBy(
+      desc(assignmentNotifications.createdAt),
+      desc(assignmentNotifications.id),
+    )
+    .limit(1);
+  if (latest?.id !== notif.id) return undefined;
 
   const [jobRow] = await db
     .select()
