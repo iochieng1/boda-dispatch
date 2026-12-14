@@ -242,7 +242,8 @@ const SMS_FALLBACK_BATCH_SIZE = 20;
  * Finds due, unacknowledged assignment notifications and texts each rider
  * once. Claiming runs under `FOR UPDATE SKIP LOCKED` and stamps `smsSentAt`
  * before the network call so multiple server instances or overlapping ticks
- * never send a duplicate SMS.
+ * never send a duplicate SMS. If the provider call fails, the claim is
+ * released and the row retried after SMS_FALLBACK_RETRY_SECONDS.
  */
 export const processDueSmsFallbacks = async (
   app: FastifyInstance,
@@ -319,8 +320,17 @@ export const processDueSmsFallbacks = async (
     } catch (err) {
       app.log.error(
         { err, notificationId: item.notificationId, jobId: item.job.id },
-        "Failed to send SMS fallback for job assignment",
+        "Failed to send SMS fallback for job assignment; will retry",
       );
+      // Release the claim so a later poll retries. The retry re-checks that the
+      // job is still assigned and unaccepted, so it stops once that changes.
+      await app.db
+        .update(assignmentNotifications)
+        .set({
+          smsSentAt: null,
+          smsDueAt: sql`now() + make_interval(secs => ${app.config.SMS_FALLBACK_RETRY_SECONDS})`,
+        })
+        .where(eq(assignmentNotifications.id, item.notificationId));
     }
   }
 

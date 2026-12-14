@@ -151,6 +151,7 @@ describe("job assignment push notifications and SMS fallback", () => {
     app = await buildTestApp(
       {
         PUSH_ACK_FALLBACK_SECONDS: 1,
+        SMS_FALLBACK_RETRY_SECONDS: 1,
         SMS_FALLBACK_POLL_INTERVAL_MS: 80,
         PUBLIC_API_URL: "https://dispatch.example.com",
       },
@@ -293,6 +294,23 @@ describe("job assignment push notifications and SMS fallback", () => {
       headers: rider.auth,
     });
     expect(afterAccept.json<Job>().acceptedAt).not.toBeNull();
+  });
+
+  it("retries the SMS fallback when the provider fails to send", async () => {
+    const rider = await signInRider();
+    const smsBefore = sms.sent.length;
+    sms.failNext = true;
+    await assignNewJob(rider.rider.id);
+
+    // The first attempt fails; a later poll retries after SMS_FALLBACK_RETRY_SECONDS.
+    const retried = await waitForSmsTo(sms, rider.rider.phone, smsBefore);
+    expect(retried.message).toContain(newJob.parcelDescription);
+
+    await new Promise((r) => setTimeout(r, 300));
+    await processDueSmsFallbacks(app);
+    expect(
+      sms.sent.slice(smsBefore).filter((m) => m.to === rider.rider.phone),
+    ).toHaveLength(1);
   });
 
   it("lets a signed-in rider accept a job using the SMS code endpoint", async () => {

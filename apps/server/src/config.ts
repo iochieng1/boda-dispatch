@@ -73,6 +73,8 @@ const envSchema = z
     // Seconds to wait for a rider's phone to acknowledge a job push before
     // falling back to SMS.
     PUSH_ACK_FALLBACK_SECONDS: z.coerce.number().int().min(1).default(60),
+    // Seconds to wait before retrying a fallback SMS the provider failed to send.
+    SMS_FALLBACK_RETRY_SECONDS: z.coerce.number().int().min(1).default(30),
     // How often the server checks for overdue unacknowledged pushes to text.
     SMS_FALLBACK_POLL_INTERVAL_MS: z.coerce
       .number()
