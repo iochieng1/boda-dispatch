@@ -9,10 +9,12 @@ import {
 import { and, desc, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 
+import { hashRefreshToken } from "../auth/refresh-tokens.js";
 import type { Database } from "../db/client.js";
 import {
   assignmentNotifications,
   jobs,
+  refreshTokens,
   riderPushTokens,
   riders,
 } from "../db/schema.js";
@@ -68,6 +70,29 @@ export const unregisterPushToken = async (
         eq(riderPushTokens.token, token),
       ),
     );
+};
+
+/**
+ * Removes a device's push token for the rider who owns `refreshToken` (called
+ * on logout, which carries no access token).
+ */
+export const unregisterPushTokenByRefreshToken = async (
+  db: Database,
+  refreshToken: string,
+  token: string,
+) => {
+  await db.delete(riderPushTokens).where(
+    and(
+      eq(riderPushTokens.token, token),
+      inArray(
+        riderPushTokens.riderId,
+        db
+          .select({ riderId: refreshTokens.riderId })
+          .from(refreshTokens)
+          .where(eq(refreshTokens.tokenHash, hashRefreshToken(refreshToken))),
+      ),
+    ),
+  );
 };
 
 /**

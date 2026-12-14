@@ -30,6 +30,19 @@ export type UnregisterPushTokenInput = z.infer<
 >;
 
 /**
+ * POST /v1/rider/auth/logout. Revokes the refresh token and, when given,
+ * removes this device's push token. Needs no access token, so a sign-out made
+ * offline can be finished later with only the stored refresh token.
+ */
+export const riderLogoutInputSchema = z
+  .object({
+    refresh_token: z.string().min(1).max(128),
+    push_token: z.string().trim().min(1).max(255).optional(),
+  })
+  .strict();
+export type RiderLogoutInput = z.infer<typeof riderLogoutInputSchema>;
+
+/**
  * Data payload attached to a job-assigned push notification. Shared by the
  * server (which sends it) and the rider app (which acks `notificationId` and
  * opens `jobId` when tapped).

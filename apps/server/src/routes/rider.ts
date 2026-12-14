@@ -9,6 +9,7 @@ import {
   riderJobUpdateInputSchema,
   type RiderJobList,
   riderLoginInputSchema,
+  riderLogoutInputSchema,
   riderSetStatusInputSchema,
   type RiderTokenPair,
   unregisterPushTokenInputSchema,
@@ -36,6 +37,7 @@ import {
   lookupAssignmentByCode,
   registerPushToken,
   unregisterPushToken,
+  unregisterPushTokenByRefreshToken,
 } from "../notifications/service.js";
 import { publishRider } from "../realtime/publish.js";
 import {
@@ -140,8 +142,15 @@ const riderAuthRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.post("/logout", async (request, reply) => {
-    const body = parseInput(refreshInputSchema, request.body, reply);
+    const body = parseInput(riderLogoutInputSchema, request.body, reply);
     if (!body) return reply;
+    if (body.push_token) {
+      await unregisterPushTokenByRefreshToken(
+        app.db,
+        body.refresh_token,
+        body.push_token,
+      );
+    }
     await revokeRefreshTokenFamily(app.db, body.refresh_token, "rider");
     return reply.code(204).send();
   });

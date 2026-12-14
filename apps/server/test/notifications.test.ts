@@ -466,6 +466,46 @@ describe("job assignment push notifications and SMS fallback", () => {
     ).toHaveLength(0);
   });
 
+  it("removes the device push token when logout carries it, without an access token", async () => {
+    const row = await createRider(app);
+    const tokens = await loginRider(app, row.phone);
+    const token = `ExponentPushToken[logout-${tokens.rider.id}]`;
+    await app.inject({
+      method: "PUT",
+      url: "/v1/rider/me/push-token",
+      payload: { token },
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+
+    // Someone else's refresh token can't remove this rider's push token.
+    const other = await loginRider(app, (await createRider(app)).phone);
+    const wrong = await app.inject({
+      method: "POST",
+      url: "/v1/rider/auth/logout",
+      payload: { refresh_token: other.refresh_token, push_token: token },
+    });
+    expect(wrong.statusCode).toBe(204);
+    expect(
+      await app.db
+        .select()
+        .from(riderPushTokens)
+        .where(eq(riderPushTokens.token, token)),
+    ).toHaveLength(1);
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/rider/auth/logout",
+      payload: { refresh_token: tokens.refresh_token, push_token: token },
+    });
+    expect(res.statusCode).toBe(204);
+    expect(
+      await app.db
+        .select()
+        .from(riderPushTokens)
+        .where(eq(riderPushTokens.token, token)),
+    ).toHaveLength(0);
+  });
+
   it("unregisters push tokens on logout and clears them when phone changes", async () => {
     const rider = await signInRider();
     const token = `ExponentPushToken[unreg-${rider.rider.id}]`;

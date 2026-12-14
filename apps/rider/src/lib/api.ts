@@ -228,6 +228,34 @@ export const createRiderApiClient = (options: {
     return jobSchema.parse(body);
   };
 
+  /**
+   * Revokes `refreshToken` on the server and removes `pushToken` from this
+   * device's registrations. Needs no access token. Returns false if the
+   * server couldn't be reached, so the caller can retry later.
+   */
+  const sendLogout = async (
+    refreshToken: string,
+    pushToken?: string | null,
+  ): Promise<boolean> => {
+    try {
+      const res = await fetchWithTimeout(
+        `${baseUrl}/v1/rider/auth/logout`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            refresh_token: refreshToken,
+            ...(pushToken ? { push_token: pushToken } : {}),
+          }),
+        },
+        doFetch,
+      );
+      return res.status < 500;
+    } catch {
+      return false;
+    }
+  };
+
   return {
     getValidAccessToken,
     refreshSession,
@@ -280,24 +308,19 @@ export const createRiderApiClient = (options: {
       return session;
     },
 
-    async logout(): Promise<void> {
+    sendLogout,
+
+    /**
+     * Signs out locally, and on the server when reachable. Returns false if
+     * the server couldn't be reached (local tokens are cleared regardless).
+     */
+    async logout(pushToken?: string | null): Promise<boolean> {
       const current = options.session.get();
-      if (current) {
-        try {
-          await fetchWithTimeout(
-            `${baseUrl}/v1/rider/auth/logout`,
-            {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ refresh_token: current.refreshToken }),
-            },
-            doFetch,
-          );
-        } catch {
-          // Best-effort network logout; local tokens are cleared regardless.
-        }
-      }
+      const delivered = current
+        ? await sendLogout(current.refreshToken, pushToken)
+        : true;
       await options.session.clear();
+      return delivered;
     },
 
     async getMe(): Promise<Rider> {
@@ -417,17 +440,6 @@ export const createRiderApiClient = (options: {
           extractErrorMessage(body, "Could not register push token"),
           res.status,
         );
-      }
-    },
-
-    async unregisterPushToken(token: string): Promise<void> {
-      try {
-        await authedRequest("/v1/rider/me/push-token", {
-          method: "DELETE",
-          body: JSON.stringify({ token }),
-        });
-      } catch {
-        // Best effort on sign-out.
       }
     },
 

@@ -3,6 +3,7 @@ import * as SecureStore from "expo-secure-store";
 
 const SESSION_KEY = "boda_dispatch_rider_session_v1";
 const PUSH_TOKEN_KEY = "boda_dispatch_rider_push_token_v1";
+const PENDING_LOGOUT_KEY = "boda_dispatch_rider_pending_logout_v1";
 
 export type StoredSession = {
   accessToken: string;
@@ -55,4 +56,39 @@ export const saveStoredPushToken = async (token: string): Promise<void> => {
 
 export const clearStoredPushToken = async (): Promise<void> => {
   await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY);
+};
+
+/**
+ * A sign-out the server never heard about (made offline). Replayed when the
+ * network returns so the refresh token is revoked and this device stops
+ * getting the signed-out rider's job pushes.
+ */
+export type PendingLogout = {
+  refreshToken: string;
+  pushToken: string | null;
+};
+
+export const loadPendingLogout = async (): Promise<PendingLogout | null> => {
+  try {
+    const raw = await SecureStore.getItemAsync(PENDING_LOGOUT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingLogout>;
+    if (typeof parsed.refreshToken !== "string") return null;
+    return {
+      refreshToken: parsed.refreshToken,
+      pushToken: typeof parsed.pushToken === "string" ? parsed.pushToken : null,
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const savePendingLogout = async (
+  pending: PendingLogout,
+): Promise<void> => {
+  await SecureStore.setItemAsync(PENDING_LOGOUT_KEY, JSON.stringify(pending));
+};
+
+export const clearPendingLogout = async (): Promise<void> => {
+  await SecureStore.deleteItemAsync(PENDING_LOGOUT_KEY);
 };

@@ -38,10 +38,13 @@ import {
 } from "../lib/outbox";
 import { connectRiderSocket, type SocketConnectionState } from "../lib/socket";
 import {
+  clearPendingLogout,
   clearStoredPushToken,
   clearStoredSession,
+  loadPendingLogout,
   loadStoredPushToken,
   loadStoredSession,
+  savePendingLogout,
   saveStoredPushToken,
   saveStoredSession,
   type StoredSession,
@@ -260,18 +263,29 @@ export const RiderProvider = ({ children }: { children: ReactNode }) => {
     };
   }, []);
 
+  // Replays a sign-out made offline, if any.
+  const retryPendingLogout = useCallback(async () => {
+    const pending = await loadPendingLogout();
+    if (!pending) return;
+    if (await api.sendLogout(pending.refreshToken, pending.pushToken)) {
+      await clearPendingLogout();
+    }
+  }, [api]);
+
   // Monitor network reachability and automatically replay outbox when online returns.
   useEffect(() => {
     const unsubscribe = NetInfo.addEventListener((state) => {
       const reachable =
         Boolean(state.isConnected) && state.isInternetReachable !== false;
       setIsOnline(reachable);
-      if (reachable && sessionRef.current) {
+      if (!reachable) return;
+      void retryPendingLogout();
+      if (sessionRef.current) {
         void flushOutbox().then(() => refreshJobs());
       }
     });
     return () => unsubscribe();
-  }, [flushOutbox, refreshJobs]);
+  }, [flushOutbox, refreshJobs, retryPendingLogout]);
 
   // Flush & catch up whenever the app returns to the foreground.
   useEffect(() => {
@@ -342,11 +356,14 @@ export const RiderProvider = ({ children }: { children: ReactNode }) => {
 
   const signOut = useCallback(async () => {
     const pushToken = await loadStoredPushToken();
-    if (pushToken) {
-      await api.unregisterPushToken(pushToken);
-      await clearStoredPushToken();
+    const refreshToken = sessionRef.current?.refreshToken;
+    const delivered = await api.logout(pushToken);
+    if (!delivered && refreshToken) {
+      // Offline: finish the server-side sign-out (revoke + drop push token)
+      // when the network returns.
+      await savePendingLogout({ refreshToken, pushToken });
     }
-    await api.logout();
+    await clearStoredPushToken();
   }, [api]);
 
   const fetchJobById = useCallback(
