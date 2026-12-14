@@ -1,19 +1,24 @@
-import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
-import { Stack, useRouter, useSegments } from "expo-router";
+import {
+  Stack,
+  useGlobalSearchParams,
+  useRouter,
+  useSegments,
+} from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef } from "react";
 import { ActivityIndicator, StyleSheet, View } from "react-native";
 
+import { registerJobPushReceiptTask } from "../src/lib/background-notifications";
 import {
   configureForegroundNotifications,
-  parseJobDeepLink,
   parseJobPushData,
   setupAndroidNotificationChannel,
 } from "../src/lib/notifications";
 import { RiderProvider, useRider } from "../src/state/rider-context";
 
 configureForegroundNotifications();
+registerJobPushReceiptTask();
 
 const NavigationShell = () => {
   const {
@@ -25,6 +30,7 @@ const NavigationShell = () => {
   } = useRider();
   const router = useRouter();
   const segments = useSegments();
+  const { id: routeJobId } = useGlobalSearchParams<{ id?: string }>();
   const handledNotificationIds = useRef(new Set<string>());
 
   // Ensure Android high-priority channel exists on launch.
@@ -45,10 +51,12 @@ const NavigationShell = () => {
 
       void ackNotification(data.notificationId);
       setPendingJobId(data.jobId);
+      // Otherwise the next launch would see this tap again and reopen the job.
+      Notifications.clearLastNotificationResponse();
     };
 
     // Cold-start tap: the app was completely closed when the rider tapped the push.
-    void Notifications.getLastNotificationResponseAsync().then(handleResponse);
+    handleResponse(Notifications.getLastNotificationResponse());
 
     const receivedSub = Notifications.addNotificationReceivedListener(
       (notification) => {
@@ -68,21 +76,6 @@ const NavigationShell = () => {
     };
   }, [ackNotification, refreshJobs, setPendingJobId]);
 
-  // Handle SMS fallback deep links (bodadispatch://jobs/<id>?code=...).
-  useEffect(() => {
-    const handleUrl = (url: string | null) => {
-      if (!url) return;
-      const parsed = parseJobDeepLink(url);
-      if (parsed) {
-        setPendingJobId(parsed.jobId);
-      }
-    };
-
-    void Linking.getInitialURL().then(handleUrl);
-    const sub = Linking.addEventListener("url", ({ url }) => handleUrl(url));
-    return () => sub.remove();
-  }, [setPendingJobId]);
-
   // Auth route guard + open any pending job tapped from a push or deep link.
   useEffect(() => {
     if (authStatus === "loading") return;
@@ -90,6 +83,15 @@ const NavigationShell = () => {
     const firstSegment = segments[0];
     if (authStatus === "unauthenticated") {
       if (firstSegment !== "login") {
+        // Expo Router opens SMS deep links (bodadispatch://jobs/<id>) itself;
+        // keep the job to open once the rider has signed in.
+        if (
+          firstSegment === "jobs" &&
+          (segments as string[])[1] === "[id]" &&
+          routeJobId
+        ) {
+          setPendingJobId(routeJobId);
+        }
         router.replace("/login");
       }
       return;
@@ -108,7 +110,7 @@ const NavigationShell = () => {
     if (firstSegment !== "jobs") {
       router.replace("/jobs");
     }
-  }, [authStatus, segments, pendingJobId, router, setPendingJobId]);
+  }, [authStatus, segments, routeJobId, pendingJobId, router, setPendingJobId]);
 
   if (authStatus === "loading") {
     return (

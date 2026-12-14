@@ -20,6 +20,8 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     ios: {
       supportsTablet: false,
       bundleIdentifier: "com.bodadispatch.rider",
+      // Lets the push receipt task run when a job push arrives in the background.
+      infoPlist: { UIBackgroundModes: ["remote-notification"] },
     },
     android: {
       package: "com.bodadispatch.rider",

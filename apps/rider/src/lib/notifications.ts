@@ -8,7 +8,6 @@ import { JOB_ASSIGNED_CHANNEL_ID } from "./notification-helpers";
 
 export {
   JOB_ASSIGNED_CHANNEL_ID,
-  parseJobDeepLink,
   parseJobPushData,
 } from "./notification-helpers";
 

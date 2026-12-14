@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  parseJobDeepLink,
+  parseBackgroundPushData,
   parseJobPushData,
 } from "../src/lib/notification-helpers";
 
@@ -17,25 +17,31 @@ describe("rider notification and deep link helpers", () => {
     expect(parseJobPushData(null)).toBeNull();
   });
 
-  it("parses bodadispatch:// job deep links with optional SMS accept code", () => {
-    expect(
-      parseJobDeepLink(
-        "bodadispatch://jobs/11111111-1111-4111-8111-111111111111?code=abcd2345",
-      ),
-    ).toEqual({
+  it("parses job push data from background task payloads", () => {
+    const payload = {
+      type: "job_assigned",
       jobId: "11111111-1111-4111-8111-111111111111",
-      acceptCode: "ABCD2345",
-    });
-
+      notificationId: "22222222-2222-4222-8222-222222222222",
+    };
     expect(
-      parseJobDeepLink(
-        "bodadispatch://jobs/11111111-1111-4111-8111-111111111111",
-      ),
-    ).toEqual({
-      jobId: "11111111-1111-4111-8111-111111111111",
-    });
-
-    expect(parseJobDeepLink("bodadispatch://jobs/not-a-uuid")).toBeNull();
-    expect(parseJobDeepLink("not a url")).toBeNull();
+      parseBackgroundPushData({
+        notification: null,
+        data: { dataString: JSON.stringify(payload) },
+      }),
+    ).toEqual(payload);
+    expect(
+      parseBackgroundPushData({ data: { body: JSON.stringify(payload) } }),
+    ).toEqual(payload);
+    expect(parseBackgroundPushData({ data: payload })).toEqual(payload);
+    expect(
+      parseBackgroundPushData({
+        actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
+        notification: { request: { content: { data: payload } } },
+      }),
+    ).toEqual(payload);
+    expect(
+      parseBackgroundPushData({ data: { dataString: "not json" } }),
+    ).toBeNull();
+    expect(parseBackgroundPushData(undefined)).toBeNull();
   });
 });

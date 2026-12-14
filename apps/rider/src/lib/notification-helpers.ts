@@ -12,31 +12,38 @@ export const parseJobPushData = (data: unknown): JobAssignedPushData | null => {
   return parsed.success ? parsed.data : null;
 };
 
-export type ParsedJobDeepLink = {
-  jobId: string;
-  acceptCode?: string;
+const parseJsonString = (value: unknown): unknown => {
+  if (typeof value !== "string") return undefined;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
 };
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
- * Parses deep links of the form `bodadispatch://jobs/<jobId>?code=<CODE>`
- * (from SMS fallbacks) into a job id and optional SMS accept code.
+ * Extracts job-assignment push data from a background notification task
+ * payload. That payload is either a notification response (a tap), or the raw
+ * remote message whose data arrives as a JSON string (`dataString`, or `body`
+ * as sent by Expo's push service) or as plain fields.
  */
-export const parseJobDeepLink = (url: string): ParsedJobDeepLink | null => {
-  try {
-    const parsed = new URL(url);
-    const segments = [parsed.hostname, ...parsed.pathname.split("/")].filter(
-      Boolean,
-    );
-    const jobsIndex = segments.indexOf("jobs");
-    const jobId = jobsIndex >= 0 ? segments[jobsIndex + 1] : undefined;
-    if (!jobId || !UUID_RE.test(jobId)) return null;
-
-    const code = parsed.searchParams.get("code")?.trim().toUpperCase();
-    return code ? { jobId, acceptCode: code } : { jobId };
-  } catch {
-    return null;
+export const parseBackgroundPushData = (
+  payload: unknown,
+): JobAssignedPushData | null => {
+  if (!payload || typeof payload !== "object") return null;
+  const p = payload as {
+    notification?: { request?: { content?: { data?: unknown } } } | null;
+    data?: Record<string, unknown>;
+  };
+  const candidates = [
+    p.notification?.request?.content?.data,
+    parseJsonString(p.data?.dataString),
+    parseJsonString(p.data?.body),
+    p.data,
+  ];
+  for (const candidate of candidates) {
+    const parsed = parseJobPushData(candidate);
+    if (parsed) return parsed;
   }
+  return null;
 };
